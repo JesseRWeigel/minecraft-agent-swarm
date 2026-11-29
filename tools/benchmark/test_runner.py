@@ -100,6 +100,34 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(comparison["scored_pair_completion_delta"],
                              round(sum(scored_deltas) / len(scored_deltas), 6))
 
+    def test_paired_sensitivity_uses_observed_outcomes_and_bounds_unknowns(self):
+        report = run_benchmark(FIXTURE)
+        scored = {"completed", "failed", "timed_out"}
+        statuses = {
+            (row["scenario_id"], row["seed"], row["condition_id"]): row["status"]
+            for row in report["runs"]
+        }
+        for comparison in report["summary"]["paired_comparisons"]:
+            baseline = comparison["baseline_condition"]
+            candidate = comparison["candidate_condition"]
+            possible_deltas = []
+            for (scenario, seed, condition), before in statuses.items():
+                if condition != baseline:
+                    continue
+                after = statuses[scenario, seed, candidate]
+                old = [int(before == "completed")] if before in scored else [0, 1]
+                new = [int(after == "completed")] if after in scored else [0, 1]
+                possible_deltas.append([b - a for a in old for b in new])
+            count = len(possible_deltas)
+            bounds = comparison["unscored_pair_sensitivity"]
+            self.assertEqual(bounds, {
+                "lower": round(sum(map(min, possible_deltas)) / count, 6),
+                "upper": round(sum(map(max, possible_deltas)) / count, 6),
+            })
+            self.assertLess(bounds["lower"], bounds["upper"])
+            self.assertLessEqual(bounds["lower"], comparison["mean_paired_completion_delta"])
+            self.assertGreaterEqual(bounds["upper"], comparison["mean_paired_completion_delta"])
+
     def test_paired_coverage_is_explicit_when_no_pair_can_be_scored(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -124,6 +152,16 @@ class RunnerTests(unittest.TestCase):
                 "neither_scored": 4,
             })
             self.assertIsNone(comparison["scored_pair_completion_delta"])
+            # With no scored candidate outcomes, both zero and full candidate
+            # completion must be considered even for the named case-study seed.
+            baseline_completed = sum(
+                row["status"] == "completed" and row["condition_id"] == "baseline"
+                for row in report["runs"]
+            )
+            self.assertEqual(comparison["unscored_pair_sensitivity"], {
+                "lower": -(baseline_completed + 4) / 20,
+                "upper": (20 - baseline_completed) / 20,
+            })
             self.assertEqual(comparison["wins"], 0)
             self.assertLess(comparison["mean_paired_completion_delta"], 0)
 
