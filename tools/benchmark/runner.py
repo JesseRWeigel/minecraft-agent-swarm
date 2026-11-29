@@ -389,17 +389,22 @@ def _paired_comparison(
         "neither_scored": 0,
     }
     deltas, scored_deltas = [], []
+    unknown_baseline = unknown_candidate = 0
     for scenario_id, seed in units:
         before = statuses[scenario_id, seed, baseline]
         after = statuses[scenario_id, seed, candidate]
         delta = int(after == "completed") - int(before == "completed")
         deltas.append(delta)
-        if before in _SCORED_STATUSES and after in _SCORED_STATUSES:
+        before_scored = before in _SCORED_STATUSES
+        after_scored = after in _SCORED_STATUSES
+        unknown_baseline += not before_scored
+        unknown_candidate += not after_scored
+        if before_scored and after_scored:
             coverage["both_scored"] += 1
             scored_deltas.append(delta)
-        elif before in _SCORED_STATUSES:
+        elif before_scored:
             coverage["baseline_only_scored"] += 1
-        elif after in _SCORED_STATUSES:
+        elif after_scored:
             coverage["candidate_only_scored"] += 1
         else:
             coverage["neither_scored"] += 1
@@ -410,6 +415,7 @@ def _paired_comparison(
         resample = [deltas[generator.randrange(len(deltas))] for _ in deltas]
         samples.append(sum(resample) / len(resample))
     samples.sort()
+    completion_delta = sum(deltas)
     return {
         "baseline_condition": baseline,
         "candidate_condition": candidate,
@@ -422,7 +428,13 @@ def _paired_comparison(
         "wins": sum(delta > 0 for delta in deltas),
         "losses": sum(delta < 0 for delta in deltas),
         "ties": sum(delta == 0 for delta in deltas),
-        "mean_paired_completion_delta": round(sum(deltas) / len(deltas), 6),
+        "mean_paired_completion_delta": round(completion_delta / len(deltas), 6),
+        # Preserve scored outcomes. For each unscored trial, allow either
+        # possible outcome without imputing it or changing the primary metric.
+        "unscored_pair_sensitivity": {
+            "lower": round((completion_delta - unknown_baseline) / len(deltas), 6),
+            "upper": round((completion_delta + unknown_candidate) / len(deltas), 6),
+        },
         "uncertainty": {
             "method": "paired_bootstrap_percentile",
             "confidence": 0.95,

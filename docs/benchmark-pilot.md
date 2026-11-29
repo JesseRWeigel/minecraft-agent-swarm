@@ -80,6 +80,14 @@ The `condition_scenario` breakdown also shows each task's status counts within e
 
 Condition differences use matched scenario_id plus seed pairs. They report wins, losses, ties, mean paired completion delta, and a deterministic paired bootstrap percentile interval. They do not calculate a difference from two independent-binomial standard errors. The delta and interval retain every planned pair, treating any noncompletion as zero. The `pair_coverage` breakdown counts pairs with both, only baseline, only candidate, or neither result scored. The separate `scored_pair_completion_delta` is a descriptive diagnostic for pairs with both results scored (null when none); it does not use the all-pair interval and may be biased when missing results differ across conditions. These intervals describe fixture variability; the mock report labels itself synthetic_mock and says it does not claim live Minecraft outcomes.
 
+The `unscored_pair_sensitivity` bounds answer a different question: how much
+could the all-pair delta move if each unscored outcome were allowed to be
+either a completion or a noncompletion? They hold scored outcomes fixed and
+keep the planned denominator. A range that includes zero does not establish
+which condition would win if the unscored outcomes were resolved. These
+are worst-case sensitivity bounds, not confidence intervals or estimates of
+what happened in those trials.
+
 A real pilot needs enough prespecified seeds for useful uncertainty. Four synthetic seeds verify the machinery and are not a power analysis.
 
 ## Failure-to-fix case-study template
