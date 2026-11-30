@@ -591,6 +591,40 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchmarkError, "duplicate run"):
                 run_benchmark(root / "experiment.json")
 
+    def test_cli_identifies_malformed_observation_without_writing_report(self):
+        cases = (
+            ("execution_status", {}, "execution_status"),
+            ("execution_status", ["completed"], "execution_status"),
+            ("execution_status", "pending", "execution_status"),
+            ("telemetry_complete", "yes", "telemetry_complete"),
+            ("metrics", {"inference": {"input_tokens": 1.5}}, "input_tokens"),
+        )
+        for field, value, diagnostic in cases:
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                index = 7
+                row = observations["runs"][index]
+                row[field] = value
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [
+                        sys.executable, "-m", "tools.benchmark.runner", "run",
+                        "--manifest", str(root / "experiment.json"),
+                        "--output", str(output),
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"runs[{index}] ({row['run_id']!r})", result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(output.exists())
+
     def test_cli_validates_and_writes_report_without_live_commands(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "report.json"
