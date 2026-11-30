@@ -199,6 +199,31 @@ class RunnerTests(unittest.TestCase):
                 group["completion_rate"], round(group["completed"] / group["trials"], 6)
             )
 
+    def test_condition_and_seed_totals_show_scored_coverage_from_trial_statuses(self):
+        report = run_benchmark(FIXTURE)
+        saw_unscored = False
+        for key in ("conditions", "condition_seed"):
+            for group in report["summary"][key]:
+                matching = [
+                    row for row in report["runs"]
+                    if row["condition_id"] == group["condition_id"]
+                    and ("seed" not in group or row["seed"] == group["seed"])
+                ]
+                counts = {
+                    status: sum(row["status"] == status for row in matching)
+                    for status in {row["status"] for row in matching}
+                }
+                scored = sum(counts.get(status, 0) for status in ("completed", "failed", "timed_out"))
+                completed = counts.get("completed", 0)
+                saw_unscored |= scored < len(matching)
+                self.assertEqual(group["status_counts"], counts)
+                self.assertEqual(group["scored_trials"], scored)
+                self.assertEqual(
+                    group["scored_completion_rate"], round(completed / scored, 6) if scored else None
+                )
+                self.assertEqual(group["completion_rate"], round(completed / len(matching), 6))
+        self.assertTrue(saw_unscored)
+
     def test_task_breakdown_does_not_fabricate_rate_when_nothing_scored(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

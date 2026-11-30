@@ -288,18 +288,32 @@ def _metric_summary(
     return result
 
 
+_SCORED_STATUSES = ("completed", "failed", "timed_out")
+
+
+def _completion_summary(counts: Counter[str]) -> dict[str, Any]:
+    trials = sum(counts.values())
+    completed = counts["completed"]
+    scored = sum(counts[status] for status in _SCORED_STATUSES)
+    return {
+        "trials": trials,
+        "completed": completed,
+        "completion_rate": round(completed / trials, 6) if trials else None,
+        "scored_trials": scored,
+        "scored_completion_rate": round(completed / scored, 6) if scored else None,
+        "status_counts": dict(sorted(counts.items())),
+    }
+
+
 def _condition_summary(
     rows: list[dict[str, Any]], condition_id: str
 ) -> dict[str, Any]:
     selected = [row for row in rows if row["condition_id"] == condition_id]
-    completed = sum(row["status"] == "completed" for row in selected)
+    completion = _completion_summary(Counter(row["status"] for row in selected))
     return {
         "condition_id": condition_id,
-        "trials": len(selected),
-        "completed": completed,
-        "completion_rate": round(completed / len(selected), 6) if selected else None,
-        "completion_uncertainty": _wilson(completed, len(selected)),
-        "status_counts": dict(sorted(Counter(row["status"] for row in selected).items())),
+        **completion,
+        "completion_uncertainty": _wilson(completion["completed"], completion["trials"]),
         "metrics": {
             "inference": _metric_summary(selected, "inference", _INFERENCE_METRICS),
             "runtime_resources": _metric_summary(
@@ -318,18 +332,13 @@ def _condition_seed_summary(
         for row in rows
         if row["condition_id"] == condition_id and row["seed"] == seed
     ]
-    completed = sum(row["status"] == "completed" for row in selected)
+    completion = _completion_summary(Counter(row["status"] for row in selected))
     return {
         "condition_id": condition_id,
         "seed": seed,
-        "trials": len(selected),
-        "completed": completed,
-        "completion_rate": round(completed / len(selected), 6) if selected else None,
-        "completion_uncertainty": _wilson(completed, len(selected)),
+        **completion,
+        "completion_uncertainty": _wilson(completion["completed"], completion["trials"]),
     }
-
-
-_SCORED_STATUSES = ("completed", "failed", "timed_out")
 
 
 def _condition_scenario_summaries(
@@ -343,19 +352,10 @@ def _condition_scenario_summaries(
     summaries = []
     for condition_id in condition_ids:
         for scenario_id in scenario_ids:
-            counts = counts_by_pair[(condition_id, scenario_id)]
-            trials = sum(counts.values())
-            completed = counts["completed"]
-            scored = sum(counts[status] for status in _SCORED_STATUSES)
             summaries.append({
                 "condition_id": condition_id,
                 "scenario_id": scenario_id,
-                "trials": trials,
-                "completed": completed,
-                "completion_rate": round(completed / trials, 6),
-                "scored_trials": scored,
-                "scored_completion_rate": round(completed / scored, 6) if scored else None,
-                "status_counts": dict(sorted(counts.items())),
+                **_completion_summary(counts_by_pair[(condition_id, scenario_id)]),
             })
     return summaries
 
