@@ -31,7 +31,7 @@ experiment.json uses schema version 1 and pins every input by a relative path an
 - Each condition pins its own config. The config repeats its condition ID and kind so a coordination config cannot be silently labeled as the baseline.
 - code, collection_context, seeds, and budgets are required. The evaluator entry pins the exact SHA-256 of `manifest.py`, `predicates.py`, and `runner.py`; the loader checks those installed source bytes and reports both the declared and observed fingerprints. The mock controller is explicitly `synthetic_fixture` with identity `unavailable`, and its collection-context Git commit is null. Replay controller commits must be real full object IDs and must agree with collection context. World IDs must agree with the reset manifest.
 
-References must stay within the bundle, must be regular files rather than symlinks, and must match their declared hash. A changed reset, condition, model, scenario, case-study, or observation file invalidates the experiment. The manifest accepts only mock and replay; live is rejected.
+References must stay within the bundle, must be regular files rather than symlinks, and must match their declared hash. A changed reset, condition, model, scenario, case-study, or observation file invalidates the experiment. The manifest accepts only mock and replay; live is rejected. If a recorded trial has malformed telemetry, the CLI identifies its zero-based index in the observation file and its run ID, and does not write a score report.
 
 The fixture covers baseline, coordination, and coaching with the same four seeds for five scenarios (60 synthetic trials). The runner requires exactly one observation for every scenario-condition-seed tuple and rejects missing, duplicate, or extra runs.
 

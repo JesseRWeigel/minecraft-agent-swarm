@@ -203,7 +203,7 @@ def _classify(
     if not isinstance(telemetry, bool):
         raise BenchmarkError("run.telemetry_complete must be a boolean")
     execution_status = run.get("execution_status")
-    if execution_status not in _EXECUTION_STATUSES:
+    if not isinstance(execution_status, str) or execution_status not in _EXECUTION_STATUSES:
         raise BenchmarkError(f"unsupported run.execution_status: {execution_status!r}")
     model_report = run.get("model_self_report")
     if model_report is not None and not isinstance(model_report, str):
@@ -547,9 +547,12 @@ def run_benchmark(manifest_path: Path) -> dict[str, Any]:
     for key in order:
         index, run = indexed[key]
         scenario_id, condition_id, seed = key
-        status, reason, predicate, metrics = _classify(
-            run, scenarios[scenario_id], experiment.manifest["budgets"]
-        )
+        try:
+            status, reason, predicate, metrics = _classify(
+                run, scenarios[scenario_id], experiment.manifest["budgets"]
+            )
+        except BenchmarkError as exc:
+            raise BenchmarkError(f"runs[{index}] ({run['run_id']!r}): {exc}") from exc
         rows.append(
             {
                 "run_id": run["run_id"],
