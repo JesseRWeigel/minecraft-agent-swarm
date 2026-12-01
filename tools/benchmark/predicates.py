@@ -39,26 +39,26 @@ def _count(goal: dict[str, Any]) -> int:
     return value
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # Python integers can be larger than a finite float can represent.
+        return False
+
+
 def _positive_number(mapping: dict[str, Any], field: str, label: str) -> float:
     value = mapping.get(field)
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
-    ):
+    if not _is_finite_number(value) or value <= 0:
         raise PredicateError(f"{label}.{field} must be a positive finite number")
     return float(value)
 
 
 def _nonnegative_number(mapping: dict[str, Any], field: str, label: str) -> float:
     value = mapping.get(field)
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    if not _is_finite_number(value) or value < 0:
         raise PredicateError(f"{label}.{field} must be a non-negative finite number")
     return float(value)
 
@@ -104,12 +104,7 @@ def _position(
     if not isinstance(dimension, str) or not dimension or not isinstance(position, dict):
         return None
     values = [position.get(axis) for axis in ("x", "y", "z")]
-    if any(
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        for value in values
-    ):
+    if any(not _is_finite_number(value) for value in values):
         return None
     return (float(values[0]), float(values[1]), float(values[2])), dimension
 
@@ -125,12 +120,7 @@ def _bounds(goal: dict[str, Any]) -> tuple[tuple[float, ...], tuple[float, ...]]
     ):
         raise PredicateError("navigation goal min and max must be three-number arrays")
     values = [*lower, *upper]
-    if any(
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        for value in values
-    ):
+    if any(not _is_finite_number(value) for value in values):
         raise PredicateError("navigation bounds must be finite numbers")
     low = tuple(float(value) for value in lower)
     high = tuple(float(value) for value in upper)
