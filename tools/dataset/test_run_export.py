@@ -3,6 +3,8 @@ import copy
 import hashlib
 import io
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -214,6 +216,45 @@ class RunExportTests(unittest.TestCase):
 
         self.assertEqual(result["totals"]["events"], 0)
         self.assertEqual(result["audit"]["by_kind"]["invalid_event_schema"], len(variants))
+
+    def assert_export_cli_audits_malformed_field(self, field, value):
+        self.add_event("observation", event_id="first-good")
+        self.add_event("observation", event_id="malformed", payload={"bad_field": field})
+        self.events[-1][field] = value
+        self.add_event("observation", event_id="last-good")
+        source_bytes = self.write_events()
+        output = self.base / "export"
+
+        result = subprocess.run(
+            [
+                sys.executable, str(Path(run_export.__file__).resolve()), "export",
+                "--event-file", str(self.event_file), "--payload-root", str(self.payload_root),
+                "--output-root", str(output), "--run-id", RUN_ID, "--scope", "closed_run",
+                "--closure-kind", "offline_snapshot", "--closure-reference", "cli-test-fixture",
+                "--asserted-by", "test-operator",
+            ],
+            text=True, capture_output=True, check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exported = json.loads(result.stdout)
+        self.assertEqual(exported["totals"]["events"], 2)
+        self.assertEqual(exported["audit"]["by_kind"]["invalid_event_schema"], 1)
+        self.assertEqual(
+            (output / "files" / "events" / self.event_file.name).read_bytes(),
+            source_bytes,
+        )
+        self.assertEqual(self.event_file.read_bytes(), source_bytes)
+        verify_manifest(output / "manifest.json")
+
+    def test_export_cli_audits_object_event_kind_and_keeps_later_events(self):
+        self.assert_export_cli_audits_malformed_field("kind", {"name": "observation"})
+
+    def test_export_cli_audits_array_event_kind_and_keeps_later_events(self):
+        self.assert_export_cli_audits_malformed_field("kind", ["observation"])
+
+    def test_export_cli_audits_unrepresentable_monotonic_time(self):
+        self.assert_export_cli_audits_malformed_field("monotonicMs", 10**400)
 
     def test_deep_payload_json_is_audited_without_aborting_raw_capture(self):
         deep = b"[" * 10000 + b"0" + b"]" * 10000 + b"\n"
