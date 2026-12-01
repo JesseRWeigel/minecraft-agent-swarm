@@ -598,6 +598,8 @@ class RunnerTests(unittest.TestCase):
             ("execution_status", "pending", "execution_status"),
             ("telemetry_complete", "yes", "telemetry_complete"),
             ("metrics", {"inference": {"input_tokens": 1.5}}, "input_tokens"),
+            ("metrics", {"inference": {"input_tokens": 10**400}}, "input_tokens"),
+            ("metrics", {"runtime_resources": {"wall_time_ms": 10**400}}, "wall_time_ms"),
         )
         for field, value, diagnostic in cases:
             with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as raw:

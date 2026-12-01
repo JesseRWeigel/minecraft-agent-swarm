@@ -59,13 +59,16 @@ def _text(mapping: dict[str, Any], field: str, label: str) -> str:
 def _nonnegative_number(value: Any, label: str) -> int | float | None:
     if value is None:
         return None
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-    ):
-        raise BenchmarkError(f"{label} must be null or a non-negative finite number")
+    message = f"{label} must be null or a non-negative finite number"
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise BenchmarkError(message)
+    # JSON integers can exceed the floating-point range used for report means.
+    try:
+        finite = math.isfinite(value)
+    except OverflowError as exc:
+        raise BenchmarkError(message) from exc
+    if not finite:
+        raise BenchmarkError(message)
     return value
 
 
