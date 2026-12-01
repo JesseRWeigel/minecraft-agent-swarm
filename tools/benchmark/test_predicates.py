@@ -70,6 +70,19 @@ class PredicateTests(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertEqual(result.reason, "missing_observation")
 
+    def test_navigation_rejects_out_of_range_goal_bounds(self):
+        scenario = {
+            "task": "navigate_to_region",
+            "goal": {
+                "actor": "atlas",
+                "dimension": "overworld",
+                "min": [10, 60, 10],
+                "max": [10**400, 80, 20],
+            },
+        }
+        with self.assertRaisesRegex(PredicateError, "navigation bounds must be finite"):
+            evaluate_goal(scenario, position(0, 64, 0), position(12, 64, 18))
+
     def test_goal_already_met_never_gets_credit(self):
         scenario = {
             "id": "acquire",

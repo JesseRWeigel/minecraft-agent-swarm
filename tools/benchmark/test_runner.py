@@ -475,6 +475,30 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(row["status"], "missing_telemetry")
             self.assertEqual(row["reason_code"], "predicate_observation_missing")
 
+    def test_cli_treats_out_of_range_navigation_coordinates_as_missing_telemetry(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            observations = json.loads((root / "observations.json").read_text())
+            target = next(row for row in observations["runs"] if row["run_id"] == "navigate-baseline-33")
+            target["final_state"]["actors"]["atlas"]["position"]["x"] = 10**400
+            self.write_json(root / "observations.json", observations)
+            self.rehash_observations(root)
+            output = root / "report.json"
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "tools.benchmark.runner", "run",
+                    "--manifest", str(root / "experiment.json"),
+                    "--output", str(output),
+                ],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(output.read_text())
+            row = next(item for item in report["runs"] if item["run_id"] == "navigate-baseline-33")
+            self.assertEqual(row["status"], "missing_telemetry")
+            self.assertEqual(row["reason_code"], "predicate_observation_missing")
+
     def test_recovery_cannot_score_an_injection_beyond_the_reported_steps(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

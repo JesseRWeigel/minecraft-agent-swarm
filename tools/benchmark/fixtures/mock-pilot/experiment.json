@@ -25,7 +25,7 @@
         },
         {
           "path": "tools/benchmark/predicates.py",
-          "sha256": "26b2f514874196b5d85eca3c4bbd5e17bda5ad13663783ca02c7e59e5c521b30"
+          "sha256": "2ebc249dc6cea42d1149a397575853907a33b30ebda659a63471ff49958ee7c4"
         },
         {
           "path": "tools/benchmark/runner.py",
