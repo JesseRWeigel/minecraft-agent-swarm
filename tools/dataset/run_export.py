@@ -203,14 +203,21 @@ def _event_schema_errors(event: dict) -> list[str]:
     if type(event.get("sequence")) is not int or event.get("sequence", 0) < 1:
         errors.append("sequence")
     monotonic = event.get("monotonicMs")
-    if type(monotonic) not in (int, float) or not math.isfinite(monotonic) or monotonic < 0:
+    try:
+        valid_monotonic = (
+            type(monotonic) in (int, float) and monotonic >= 0 and math.isfinite(monotonic)
+        )
+    except OverflowError:
+        # A JSON integer can be larger than a finite duration can represent.
+        valid_monotonic = False
+    if not valid_monotonic:
         errors.append("monotonicMs")
     for field in ("actionId", "requestId"):
         value = event.get(field)
         if value is not None and (not isinstance(value, str) or not value):
             errors.append(field)
     kind = event.get("kind")
-    if kind not in EVENT_KINDS:
+    if not isinstance(kind, str) or kind not in EVENT_KINDS:
         errors.append("kind")
     if kind in ("action_started", "action_finished") and not isinstance(event.get("actionId"), str):
         errors.append("actionId_required")
