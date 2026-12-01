@@ -70,7 +70,14 @@ const capFailures = new Map<string, { n: number; at: number }>();
 /** Exactly what the eat action will consume. */
 const EDIBLE = new Set<string>(FOOD_PRIORITY);
 import { getAllMemoryStores, getBotMemoryStore } from "./memory-registry.js";
-import { updateBulletin, formatTeamBulletin } from "./bulletin.js";
+import {
+  updateBulletin,
+  formatTeamBulletin,
+  formatCoordinationAdvice,
+  inferWorkClaim,
+  claimWork,
+  releaseWork,
+} from "./bulletin.js";
 import { createLogger } from "../util/logger.js";
 import { recordAction, recordSkillResult, checkInventoryMilestones } from "./scoreboard.js";
 import { getTechTreeLine } from "./curriculum.js";
@@ -1235,6 +1242,11 @@ export class BotBrain {
     // Team bulletin
     const teamStatus = formatTeamBulletin(this.roleConfig.name);
     if (teamStatus) ctx += `\n${teamStatus}`;
+
+    // Structured coordination: requests, overlapping work and handoffs the
+    // status text alone does not express.
+    const coordination = formatCoordinationAdvice(this.roleConfig.name);
+    if (coordination) ctx += coordination;
 
     // Recent failures
     this.purgeExpiredFailures();
@@ -5412,6 +5424,13 @@ export class BotBrain {
       goal: this.currentGoal || decision.goal,
       lastResult: result.slice(0, 120),
     });
+
+    // Broadcast the work this decision actually started, so teammates can
+    // avoid picking the same target. Logistics and survival actions clear a
+    // stale claim instead of leaving a bot marked as mining forever.
+    const claim = inferWorkClaim(decision);
+    if (claim) claimWork(this.roleConfig.name, claim);
+    else releaseWork(this.roleConfig.name);
 
     // Update overlay with result
     this.overlayUpdater({
