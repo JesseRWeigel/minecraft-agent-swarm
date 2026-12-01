@@ -281,12 +281,14 @@ def _observed_transfer_count(
         event_ids.add(event_id)
         if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
             raise PredicateError(f"observed_transfers[{index}].count must be positive")
-        if (
-            value.get("observer_id") == observer_id
-            and value.get("donor") == donor
-            and value.get("recipient") == recipient
-            and value.get("item") == item
-        ):
+        # A well-formed nonmatching transfer is a negative observation.
+        # An event with no usable identity is malformed, not a negative.
+        label = f"observed_transfers[{index}]"
+        key = tuple(
+            _name(value, field, label)
+            for field in ("observer_id", "donor", "recipient", "item")
+        )
+        if key == (observer_id, donor, recipient, item):
             total += count
     return total
 
