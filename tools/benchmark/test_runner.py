@@ -651,6 +651,44 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_cli_rejects_malformed_handoff_identities_instead_of_scoring_them(self):
+        for field, value in (
+            ("observer_id", None),
+            ("donor", []),
+            ("recipient", ""),
+            ("item", 7),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                index, row = next(
+                    (i, run) for i, run in enumerate(observations["runs"])
+                    if run["run_id"] == "handoff-baseline-44"
+                )
+                transfer = row["final_state"]["observed_transfers"][0]
+                if value is None:
+                    del transfer[field]
+                else:
+                    transfer[field] = value
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [
+                        sys.executable, "-m", "tools.benchmark.runner", "run",
+                        "--manifest", str(root / "experiment.json"),
+                        "--output", str(output),
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"runs[{index}] ({row['run_id']!r})", result.stderr)
+                self.assertIn(f"observed_transfers[0].{field}", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(output.exists())
+
     def test_cli_validates_and_writes_report_without_live_commands(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "report.json"
