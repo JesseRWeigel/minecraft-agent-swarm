@@ -4,6 +4,7 @@
 import type { Bot } from "mineflayer";
 import { Vec3 } from "vec3";
 import { snapshotChest } from "./stash-ledger.js";
+import { stashWithdrawalMatchName } from "./stash-item-match.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
 import { safeGoto } from "../bot/actions.js";
@@ -863,6 +864,71 @@ export function shouldKeep(
 
 export { STASH_ROWS };
 
+export interface StashDepositObservation {
+  chest: { x: number; y: number; z: number };
+  item: string;
+  count: number;
+  observedAtMs: number;
+  /** Checks the current process ledger at this position, not world identity or live stock. */
+  isCurrent: (nowMs?: number) => boolean;
+}
+
+type DepositDelta = Omit<StashDepositObservation, "isCurrent">;
+const DEPOSIT_EVIDENCE_TTL_MS = 120_000;
+
+type DepositContainer = Awaited<ReturnType<Bot["openContainer"]>>;
+
+/** Observe units only when both ends agree with a successful transfer.
+ *  This is point-in-time evidence, not a promise that the chest still holds them. */
+async function depositWithObservation(
+  bot: Bot,
+  container: DepositContainer,
+  pos: Vec3,
+  item: { type: number; name: string; count: number },
+  observations?: DepositDelta[],
+): Promise<void> {
+  const { type, name, count } = item;
+  const sample = () => {
+    try {
+      const units = (items: { name: string; count: number }[]) =>
+        items.reduce((sum, entry) => sum + (entry.name === name ? entry.count : 0), 0);
+      return { chest: units(container.containerItems()), held: units(bot.inventory.items()) };
+    } catch {
+      return undefined;
+    }
+  };
+  const before = observations && Number.isInteger(count) && count > 0 && count <= 64 ? sample() : undefined;
+  await container.deposit(type, null, count);
+  if (!before || !observations) return;
+  const after = sample();
+  if (after && after.chest - before.chest === count && before.held - after.held === count) {
+    observations.push({ chest: { x: pos.x, y: pos.y, z: pos.z }, item: name, count, observedAtMs: Date.now() });
+  }
+}
+
+/** Bind observations only after writing the actual final contents to the ledger. */
+function recordDepositSnapshot(
+  container: DepositContainer,
+  pos: Vec3,
+  observations?: DepositDelta[],
+  observe?: (observation: StashDepositObservation) => void,
+): void {
+  const revisionContains = snapshotChest(pos, container.containerItems(), container.inventoryStart);
+  if (container.inventoryStart !== 27 || !observations || !observe) return;
+  for (const delta of observations) {
+    const isCurrent = (nowMs = Date.now()) =>
+      nowMs >= delta.observedAtMs &&
+      nowMs - delta.observedAtMs < DEPOSIT_EVIDENCE_TTL_MS &&
+      revisionContains(delta.item, delta.count);
+    if (!isCurrent()) continue;
+    try {
+      observe({ ...delta, isCurrent });
+    } catch {
+      // An evidence consumer cannot invalidate a completed game transaction.
+    }
+  }
+}
+
 /**
  * Walk to stash, find the correct category chest for each item, deposit.
  * Keeps items on the bot's keepItems list.
@@ -882,6 +948,7 @@ export async function depositStash(
    *  Run 597: a pre-trip deposit into a stash of full chests ran the whole
    *  480 s skill budget and the village trip never marched. */
   deadlineMs = Number.POSITIVE_INFINITY,
+  observeDeposit?: (observation: StashDepositObservation) => void,
 ): Promise<string> {
   const PICK_RANK: Record<string, number> = {
     wooden_pickaxe: 0,
@@ -1077,15 +1144,16 @@ export async function depositStash(
       try {
         await clearChestRoof(bot, fallback.position);
         const container = await openContainerTimed(bot, fallback);
+        const observations: DepositDelta[] | undefined = observeDeposit ? [] : undefined;
         for (const item of items) {
           try {
-            await container.deposit(item.type, null, item.count);
+            await depositWithObservation(bot, container, fallback.position, item, observations);
             deposited += item.count;
           } catch {
             // Chest might be full
           }
         }
-        snapshotChest(fallback.position, container.containerItems(), container.inventoryStart);
+        recordDepositSnapshot(container, fallback.position, observations, observeDeposit);
         container.close();
       } catch (err) {
         const dist = bot.entity.position.distanceTo(fallback.position);
@@ -1172,16 +1240,17 @@ export async function depositStash(
           throw navErr; // genuinely could not get there — keep the old attribution
         }
         const container = await openContainerTimed(bot, chest);
+        const observations: DepositDelta[] | undefined = observeDeposit ? [] : undefined;
         const leftover: typeof pending = [];
         for (const item of pending) {
           try {
-            await container.deposit(item.type, null, item.count);
+            await depositWithObservation(bot, container, chest.position, item, observations);
             deposited += item.count;
           } catch {
             leftover.push(item); // this chest has no room for it — try the next candidate
           }
         }
-        snapshotChest(chest.position, container.containerItems(), container.inventoryStart);
+        recordDepositSnapshot(container, chest.position, observations, observeDeposit);
         container.close();
         banked = true;
         pending = leftover;
@@ -1360,6 +1429,7 @@ export async function depositStash(
           // just made room for. Step adjacent, let the block settle, and retry
           // once before giving up.
           const container = await openNewChest(bot, placed);
+          const observations: DepositDelta[] | undefined = observeDeposit ? [] : undefined;
           // FRESH keep-counts for this second pass. Reusing the first pass's
           // populated map means every reserve reads as already full, so the
           // items kept in pass one (the only pickaxe, the food buffer) would
@@ -1370,13 +1440,13 @@ export async function depositStash(
             if (shouldKeep(item.name, keepItems, expansionKept, item.count, materialReserve, pickaxeKeep, foodKeep))
               continue;
             try {
-              await container.deposit(item.type, null, item.count);
+              await depositWithObservation(bot, container, placed.position, item, observations);
               deposited += item.count;
             } catch {
               break; // new chest full too
             }
           }
-          snapshotChest(placed.position, container.containerItems(), container.inventoryStart);
+          recordDepositSnapshot(container, placed.position, observations, observeDeposit);
           container.close();
           noChest = 0;
         } else {
@@ -1432,9 +1502,14 @@ export async function depositStash(
   return `Deposited ${deposited} items at the stash.`;
 }
 
-/**
- * Walk to stash, find item in categorized chests, withdraw specified count.
- */
+/** Evidence for an advisory request, not an assertion that the whole stash is empty. */
+export interface StashWithdrawalObservation {
+  item: string;
+  wanted: number;
+  gained: number;
+}
+
+/** Walk to stash, find item in categorized chests, withdraw specified count. */
 export async function withdrawStash(
   bot: Bot,
   stashPos: { x: number; y: number; z: number },
@@ -1445,18 +1520,13 @@ export async function withdrawStash(
    *  could rig a rod sat at (285, 4, -313), 66 blocks under the stash, and
    *  the miner can walk his own shafts down to it. */
   deepOk = false,
+  observe?: (observation: StashWithdrawalObservation) => void,
 ): Promise<string> {
   await safeGoto(bot, new goals.GoalNear(stashPos.x, stashPos.y, stashPos.z, 3), stashWalkMs(bot, stashPos));
 
   const category = categorizeItem(itemName);
 
-  // Wood-family fuzzy matching: bots request "oak_log" while the stash holds
-  // birch/spruce (exact-name miss — the raw_beef lesson again: 58 failed
-  // withdrawals in one night while wood sat in the chests). Any wood variant
-  // or generic term matches the whole family via substring.
-  let matchName = itemName;
-  if (/^([a-z]+_)?logs?$|^wood$/.test(itemName) || itemName.endsWith("_log")) matchName = "_log";
-  else if (/^([a-z]+_)?planks?$/.test(itemName) || itemName.endsWith("_planks")) matchName = "_planks";
+  const matchName = stashWithdrawalMatchName(itemName);
   const rowOffset = getRowOffset(category);
   const chestPos = new Vec3(stashPos.x + rowOffset, stashPos.y, stashPos.z);
 
@@ -1563,6 +1633,9 @@ export async function withdrawStash(
 
   let withdrawn = 0;
   let openFailures = 0;
+  let checkedChests = 0;
+  let transferFailed = false;
+  let scanTimedOut = false;
   const needed = count;
 
   // Time-box the whole scan. The stash sprawled to 60+ chests, and walking
@@ -1576,6 +1649,7 @@ export async function withdrawStash(
   for (const chest of chestsToTry) {
     if (withdrawn >= needed) break;
     if (Date.now() > scanDeadline) {
+      scanTimedOut = true;
       console.log(
         `[Stash] withdraw scan hit its ${Math.round(budgetMs / 1000)}s budget after ${withdrawn}/${needed} ${matchName}`,
       );
@@ -1622,12 +1696,14 @@ export async function withdrawStash(
             await container.withdraw(slot.type, null, take);
             withdrawn += take;
           } catch (e) {
+            transferFailed = true;
             console.log(`[Stash] withdraw of ${slot.count}x ${slot.name} FAILED: ${(e as Error).message}`);
           }
         }
       }
       snapshotChest(chest.position, container.containerItems(), container.inventoryStart);
       container.close();
+      checkedChests++;
     } catch (e) {
       // A silent open-failure here once let a bot stand beside the ledger's
       // gold chest and report the whole stash empty. Name the first few.
@@ -1657,6 +1733,9 @@ export async function withdrawStash(
         );
       }
     }, 1000);
+  }
+  if (observe && checkedChests > 0 && !scanTimedOut && openFailures === 0 && !transferFailed && gained >= withdrawn) {
+    observe({ item: itemName, wanted: needed, gained });
   }
   if (gained <= 0 && withdrawn > 0) {
     return `Tried to withdraw ${itemName} but it never reached your inventory (stash transfer failed) — the stash may be empty of it. Gather it yourself or check a different item.`;

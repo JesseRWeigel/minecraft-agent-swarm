@@ -27,7 +27,14 @@ import { runSkill } from "../skills/executor.js";
 import { checkRetiredWithParole, getSkillStats } from "../skills/reliability.js";
 import { runNeuralCombat } from "../neural/combat.js";
 import { LOG_TYPES } from "../skills/materials.js";
-import { depositStash, withdrawStash } from "../skills/stash.js";
+import {
+  depositStash,
+  withdrawStash,
+  type StashWithdrawalObservation,
+  type StashDepositObservation,
+} from "../skills/stash.js";
+import { getStashSession } from "./stash-session.js";
+import { clearResourceRequest, offerResource, requestResource } from "./bulletin.js";
 import { RESUMABLE_PROTOCOL } from "./memory.js";
 import { config } from "../config.js";
 
@@ -68,7 +75,13 @@ const DIRECT_ACTION_TIMEOUT_MS = 150_000;
  * @returns A user-facing success, refusal, timeout, or failure message. Expected
  * failures are represented as strings rather than thrown into the brain loop.
  */
-export async function executeAction(bot: Bot, action: string, params: Record<string, any>): Promise<string> {
+export async function executeAction(
+  bot: Bot,
+  action: string,
+  params: Record<string, any>,
+  bulletinName?: string,
+  mayPublishBulletin?: () => boolean,
+): Promise<string> {
   const delegatesToSkill = action === "invoke_skill" || skillRegistry.get(action) !== undefined;
   if (delegatesToSkill) {
     return executeActionInner(bot, action, params);
@@ -102,13 +115,98 @@ export async function executeAction(bot: Bot, action: string, params: Record<str
   });
 
   try {
-    return await Promise.race([executeActionInner(bot, action, params), timeout]);
+    // Return the evidence with this action's winning result. A late completion
+    // after the watchdog must never create or clear a teammate request.
+    let observation: StashWithdrawalObservation | undefined;
+    const session =
+      bulletinName && (action === "deposit_stash" || action === "withdraw_stash") ? getStashSession(bot) : undefined;
+    const deposits = new Map<string, StashDepositObservation>();
+    const isSingleChest = (entry: StashDepositObservation): boolean => {
+      try {
+        const { x, y, z } = entry.chest;
+        const chest = bot.blockAt(new Vec3(x, y, z));
+        return chest?.name === "chest" && chest.getProperties().type === "single";
+      } catch {
+        return false;
+      }
+    };
+    const winner = await Promise.race([
+      executeActionInner(
+        bot,
+        action,
+        params,
+        (observed) => {
+          observation = observed;
+        },
+        session && action === "deposit_stash"
+          ? (entry) => {
+              if (isSingleChest(entry) && (deposits.size < 36 || deposits.has(entry.item))) {
+                deposits.set(entry.item, entry);
+              }
+            }
+          : undefined,
+      ).then((result) => ({
+        result,
+        observation,
+        deposits,
+      })),
+      timeout.then((result) => ({ result, observation: undefined, deposits: undefined })),
+    ]);
+    // The brain can interrupt this action before the direct-action watchdog.
+    // Preserve observed world state, but do not publish it as this action’s advice.
+    if (bulletinName && mayPublishBulletin && !mayPublishBulletin()) return winner.result;
+    const evidence = winner.observation;
+    if (
+      bulletinName &&
+      evidence &&
+      (!session || getStashSession(bot) === session) &&
+      bot.registry?.itemsByName?.[evidence.item]?.name === evidence.item &&
+      Number.isInteger(evidence.wanted) &&
+      evidence.wanted >= 1 &&
+      evidence.wanted <= 64
+    ) {
+      if (evidence.gained >= evidence.wanted) {
+        clearResourceRequest(bulletinName, evidence.item);
+      } else {
+        requestResource(
+          bulletinName,
+          {
+            resource: evidence.item,
+            count: evidence.wanted - evidence.gained,
+            reason: "not enough in checked stash chests",
+          },
+          undefined,
+          session ? { world: session.world, stillAvailable: () => getStashSession(bot) === session } : undefined,
+        );
+      }
+    }
+    if (bulletinName && session && /^Deposited [1-9][0-9]* items[. ]/.test(winner.result)) {
+      for (const entry of winner.deposits?.values() ?? []) {
+        if (bot.registry?.itemsByName?.[entry.item]?.name !== entry.item) continue;
+        const stillAvailable = (now: number) =>
+          getStashSession(bot) === session && entry.isCurrent(now) && isSingleChest(entry);
+        if (!stillAvailable(Date.now())) continue;
+        offerResource(
+          bulletinName,
+          { resource: entry.item, count: entry.count, location: entry.chest },
+          entry.observedAtMs,
+          { world: session.world, stillAvailable },
+        );
+      }
+    }
+    return winner.result;
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-async function executeActionInner(bot: Bot, action: string, params: Record<string, any>): Promise<string> {
+async function executeActionInner(
+  bot: Bot,
+  action: string,
+  params: Record<string, any>,
+  observeWithdrawal?: (observation: StashWithdrawalObservation) => void,
+  observeDeposit?: (observation: StashDepositObservation) => void,
+): Promise<string> {
   try {
     switch (action) {
       case "gather_wood":
@@ -266,7 +364,16 @@ async function executeActionInner(bot: Bot, action: string, params: Record<strin
         const stashPos = params.stashPos;
         const keepItems = params.keepItems;
         if (!stashPos) return "No stash position configured.";
-        return await depositStash(bot, stashPos, keepItems ?? [], params.materialReserve, params.canMine);
+        return await depositStash(
+          bot,
+          stashPos,
+          keepItems ?? [],
+          params.materialReserve,
+          params.canMine,
+          undefined,
+          undefined,
+          observeDeposit,
+        );
       }
       case "withdraw_stash": {
         const stashPos = params.stashPos;
@@ -274,7 +381,7 @@ async function executeActionInner(bot: Bot, action: string, params: Record<strin
         const item = params.item as string;
         const count = (params.count as number) || 1;
         if (!item) return "withdraw_stash needs an 'item' param.";
-        return await withdrawStash(bot, stashPos, item, count);
+        return await withdrawStash(bot, stashPos, item, count, undefined, false, observeWithdrawal);
       }
       default: {
         // Check if this is a registered skill

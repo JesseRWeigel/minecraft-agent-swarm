@@ -10,6 +10,9 @@
 import fs from "node:fs";
 
 import { resolveModulePath } from "../module-path.js";
+import { stashItemMatches } from "./stash-item-match.js";
+
+export { stashItemMatches } from "./stash-item-match.js";
 
 export interface ChestSnapshot {
   /** "x,y,z" */
@@ -107,21 +110,30 @@ const CATEGORY_MATCHERS: { key: string; match: (n: string) => boolean }[] = [
   },
 ];
 
+/** An in-memory check against one exact ledger entry, never a persisted ID. */
+export type ChestRevisionCheck = (item: string, count: number) => boolean;
+
 /** Record actual chest contents whenever a bot has one open. */
 export function snapshotChest(
   pos: { x: number; y: number; z: number },
   items: { name: string; count: number }[],
   totalSlots = 27,
-): void {
+): ChestRevisionCheck {
   const key = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
-  chests.set(key, {
+  const snapshot: ChestSnapshot = {
     pos: key,
     items: items.map((i) => ({ name: i.name, count: i.count })),
     usedSlots: items.length,
     totalSlots,
     updatedAt: Date.now(),
-  });
+  };
+  chests.set(key, snapshot);
   schedulePersist();
+  return (item, count) =>
+    chests.get(key) === snapshot &&
+    Number.isSafeInteger(count) &&
+    count > 0 &&
+    snapshot.items.reduce((units, stack) => units + (stack.name === item ? stack.count : 0), 0) >= count;
 }
 
 /**
@@ -143,19 +155,6 @@ export function forgetChest(pos: { x: number; y: number; z: number }): boolean {
  * actually has the item instead of scanning a 60-chest sprawl in position
  * order until the watchdog fires.
  */
-/**
- * Substring match for stash lookups, minus the poisonous variant. Run 627:
- * "potato" counted and withdrew 3 poisonous_potato for a starving Flora,
- * and the eat action rightly refused them.
- */
-export function stashItemMatches(name: string, matchName: string): boolean {
-  // Run 848: the pantry asked for "cod" at health 1, the withdraw took a fish
-  // bucket, and the meal after it found "No food in inventory!". A food
-  // request never means the bucket the fish rides in.
-  if (name.endsWith("_bucket") && !matchName.includes("bucket")) return false;
-  return name.includes(matchName) && !name.startsWith("poisonous_");
-}
-
 /** Total count of an item across ledger chests, optionally only those within 10 blocks of a y level. */
 export function stashCount(matchName: string, nearY?: number): number {
   let n = 0;

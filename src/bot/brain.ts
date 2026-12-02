@@ -1,3 +1,4 @@
+import { getStashSession } from "./stash-session.js";
 /**
  * Event-driven decision engine — replaces the 500ms polling loop.
  *
@@ -70,14 +71,7 @@ const capFailures = new Map<string, { n: number; at: number }>();
 /** Exactly what the eat action will consume. */
 const EDIBLE = new Set<string>(FOOD_PRIORITY);
 import { getAllMemoryStores, getBotMemoryStore } from "./memory-registry.js";
-import {
-  updateBulletin,
-  formatTeamBulletin,
-  formatCoordinationAdvice,
-  inferWorkClaim,
-  claimWork,
-  releaseWork,
-} from "./bulletin.js";
+import { updateBulletin, formatTeamBulletin, formatCoordinationAdvice, inferWorkClaim, claimWork } from "./bulletin.js";
 import { createLogger } from "../util/logger.js";
 import { recordAction, recordSkillResult, checkInventoryMilestones } from "./scoreboard.js";
 import { getTechTreeLine } from "./curriculum.js";
@@ -176,6 +170,7 @@ export class BotBrain {
   private skillRunning = isSkillRunning;
   private skillAborter = abortActiveSkill;
   private interruptionGeneration = 0;
+  private releaseActiveWorkClaim?: () => void;
   private interruptionHistory: Array<{ generation: number; reason: string }> = [];
 
   // Processing state
@@ -801,6 +796,8 @@ export class BotBrain {
   }
 
   private markInterruption(reason: string): void {
+    this.releaseActiveWorkClaim?.();
+    this.releaseActiveWorkClaim = undefined;
     const generation = ++this.interruptionGeneration;
     this.interruptionHistory.push({ generation, reason });
     if (this.interruptionHistory.length > 256) this.interruptionHistory.shift();
@@ -1245,7 +1242,7 @@ export class BotBrain {
 
     // Structured coordination: requests, overlapping work and handoffs the
     // status text alone does not express.
-    const coordination = formatCoordinationAdvice(this.roleConfig.name);
+    const coordination = formatCoordinationAdvice(this.roleConfig.name, undefined, getStashSession(this.bot)?.world);
     if (coordination) ctx += coordination;
 
     // Recent failures
@@ -4967,7 +4964,14 @@ export class BotBrain {
     }
     this.activeAction = action;
     try {
-      const result = await this.actionExecutor(this.bot, action, params);
+      const generation = this.interruptionGeneration;
+      const result = await this.actionExecutor(
+        this.bot,
+        action,
+        params,
+        this.roleConfig.name,
+        () => this.interruptionGeneration === generation && !this.paused && !this.stopped,
+      );
       if (
         /Navigation timed out|Stuck — not making progress|No path to the goal|No route from here|Couldn't reach|Couldn't move|path blocked/i.test(
           result,
@@ -5336,6 +5340,10 @@ export class BotBrain {
       }
     }
 
+    this.releaseActiveWorkClaim?.();
+    const claim = inferWorkClaim({ ...decision, params: normalizedParams });
+    const releaseClaim = claim ? claimWork(this.roleConfig.name, claim) : undefined;
+    this.releaseActiveWorkClaim = releaseClaim;
     let result: string;
     try {
       result = await this.executeActionUnlessPaused(decision.action, normalizedParams, false);
@@ -5350,6 +5358,9 @@ export class BotBrain {
         return this.finishActionCapture(capture, "cancelled", interruptionReason, result, [observation.payloadRef]);
       }
       return this.finishActionCapture(capture, "failed", "execution_exception", result, [observation.payloadRef]);
+    } finally {
+      releaseClaim?.();
+      if (this.releaseActiveWorkClaim === releaseClaim) this.releaseActiveWorkClaim = undefined;
     }
     this.lastAction = decision.action;
     this.lastResult = result;
@@ -5424,13 +5435,6 @@ export class BotBrain {
       goal: this.currentGoal || decision.goal,
       lastResult: result.slice(0, 120),
     });
-
-    // Broadcast the work this decision actually started, so teammates can
-    // avoid picking the same target. Logistics and survival actions clear a
-    // stale claim instead of leaving a bot marked as mining forever.
-    const claim = inferWorkClaim(decision);
-    if (claim) claimWork(this.roleConfig.name, claim);
-    else releaseWork(this.roleConfig.name);
 
     // Update overlay with result
     this.overlayUpdater({

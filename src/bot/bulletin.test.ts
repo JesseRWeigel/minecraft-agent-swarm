@@ -99,23 +99,36 @@ test("bulletin: duplicate work is phrased as a decision hint", () => {
   assert.match(advice, /AVOID DUPLICATE WORK:/);
   assert.match(advice, /- Forge is already mining iron; pick another target or support them/);
   assert.doesNotMatch(advice, /Flora is already/);
-  assert.equal(board.formatCoordinationAdvice("Mason", NOW), "", "a non-miner gets no duplicate hint");
+  const idleAdvice = board.formatCoordinationAdvice("Mason", NOW);
+  assert.doesNotMatch(idleAdvice, /AVOID DUPLICATE WORK:/, "an idle teammate gets no duplicate hint");
+  assert.match(idleAdvice, /ACTIVE TEAM WORK:\n- Forge is mining iron/);
 });
 
-test("bulletin: one request per resource, aliases collapse, and requests can be cleared", () => {
+test("bulletin: replaces only an identical request and clears it independently", () => {
   const board = new BulletinBoard();
   board.requestResource("Flora", { resource: "raw_iron", count: 8, reason: "smelting" }, NOW);
   board.requestResource("Flora", { resource: "iron_ore", count: 2 }, NOW + 1000);
+  board.requestResource("Flora", { resource: " raw_iron ", count: 4 }, NOW + 1000);
   board.requestResource("Flora", { resource: "wood", count: 4 }, NOW);
 
   const snapshot = board.snapshot("Forge", NOW + 1000);
   const iron = snapshot.requests.filter((entry) => entry.request.resource === "iron_ore");
-  assert.equal(iron.length, 1, "raw_iron and iron_ore are one request");
-  assert.equal(iron[0].request.count, 2, "the newer request replaces the older count");
+  assert.equal(iron.length, 1);
+  assert.equal(iron[0].request.count, 2);
+  assert.deepEqual(
+    snapshot.requests.filter((entry) => entry.request.resource === "raw_iron").map(({ request }) => request.count),
+    [4],
+  );
   assert.equal(snapshot.requests.filter((entry) => entry.request.resource === "wood").length, 1);
 
-  board.clearResourceRequest("Flora", "iron");
-  assert.equal(board.snapshot("Forge", NOW + 1000).requests.length, 1);
+  board.clearResourceRequest("Flora", "iron_ore");
+  assert.deepEqual(
+    board
+      .snapshot("Forge", NOW + 1000)
+      .requests.map(({ request }) => request.resource)
+      .sort(),
+    ["raw_iron", "wood"],
+  );
 });
 
 test("bulletin: one offer per resource and clearing does not touch other offers", () => {
@@ -131,6 +144,8 @@ test("bulletin: one offer per resource and clearing does not touch other offers"
   assert.equal(iron[0].offer.count, 8);
 
   board.clearResourceOffer("Forge", "iron_ore");
+  assert.equal(board.snapshot("Flora", NOW + 1000).handoffs.length, 1);
+  board.clearResourceOffer("Forge", "raw_iron");
   snapshot = board.snapshot("Flora", NOW + 1000);
   assert.equal(snapshot.handoffs.filter((entry) => entry.resource === "raw_iron").length, 0);
   assert.equal(snapshot.handoffs.length, 0);
@@ -155,7 +170,7 @@ test("bulletin: a teammate's offer fills my request and appears in the advice", 
 test("bulletin: my offer can satisfy a teammate's request in the other direction", () => {
   const board = new BulletinBoard();
   board.offerResource("Forge", { resource: "raw_iron", count: 4 }, NOW);
-  board.requestResource("Flora", { resource: "iron_ore", count: 4, reason: "smelting" }, NOW);
+  board.requestResource("Flora", { resource: "raw_iron", count: 4, reason: "smelting" }, NOW);
 
   const handoffs = board.snapshot("Forge", NOW).handoffs;
   assert.equal(handoffs.length, 1);
@@ -175,11 +190,11 @@ test("bulletin: advice lists other bots' requests but never my own", () => {
   assert.doesNotMatch(advice, /Forge needs wood/);
 });
 
-test("bulletin: expired requests and unrelated signals produce no advice", () => {
+test("bulletin: expired requests, offers and work claims produce no advice", () => {
   const board = new BulletinBoard();
   board.requestResource("Flora", { resource: "wood", count: 4 }, NOW - 121_000);
   board.offerResource("Forge", { resource: "raw_iron", count: 2 }, NOW - 121_000);
-  board.claimWork("Forge", { activity: "mining", target: "coal" }, NOW);
+  board.claimWork("Forge", { activity: "mining", target: "coal" }, NOW - 31_000);
 
   assert.equal(board.formatCoordinationAdvice("Flora", NOW), "");
   assert.deepEqual(board.snapshot("Flora", NOW), { duplicates: [], handoffs: [], requests: [] });

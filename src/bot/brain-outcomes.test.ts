@@ -7,6 +7,7 @@ import { Vec3 } from "vec3";
 
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
 import { BotBrain } from "./brain.js";
+import { formatCoordinationAdvice } from "./bulletin.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -417,4 +418,51 @@ test("ungated deterministic reflexes preserve their direct action behavior and a
   assert.equal(start.payload.proposedDecision.thought, "Respawn hostile reflex");
   assert.equal(terminal.event.actionId, start.event.actionId);
   assert.equal(terminal.payload.outcome.status, "unknown");
+});
+
+test("teammates see a mining claim before choosing, and not after dispatch settles", async () => {
+  const { brain } = setup();
+  brain.roleConfig.name = "Pre-choice Miner";
+  const gate = deferred<string>();
+  brain.actionExecutor = () => gate.promise;
+  const running = brain.executeDecision({ thought: "mine", action: "mine_block", params: { blockType: "iron_ore" } });
+  try {
+    assert.match(formatCoordinationAdvice("Idle Teammate"), /Pre-choice Miner is mining iron/);
+  } finally {
+    gate.resolve("Mined 1 iron ore.");
+    await running;
+  }
+  assert.doesNotMatch(formatCoordinationAdvice("Idle Teammate"), /Pre-choice Miner is mining iron/);
+});
+
+test("interruption clears a claim and an older completion cannot clear a newer one", async () => {
+  for (const interrupt of ["pause", "markDeathInterruption", "stop"]) {
+    const { brain } = setup();
+    const name = `Interrupted Miner ${interrupt}`;
+    brain.roleConfig.name = name;
+    const old = deferred<string>();
+    const fresh = deferred<string>();
+    brain.actionExecutor = (_bot: unknown, _action: string, params: Record<string, unknown>) =>
+      params.blockType === "coal_ore" ? fresh.promise : old.promise;
+    const first = brain.executeDecision({ thought: "old", action: "mine_block", params: { blockType: "iron_ore" } });
+    brain[interrupt]();
+    try {
+      assert.doesNotMatch(formatCoordinationAdvice("Idle Teammate"), new RegExp(name));
+      if (interrupt === "pause") brain.resume();
+      if (interrupt === "stop") continue;
+      const second = brain.executeDecision({ thought: "new", action: "mine_block", params: { blockType: "coal_ore" } });
+      try {
+        old.resolve("Mined 1 iron ore.");
+        await first;
+        assert.match(formatCoordinationAdvice("Idle Teammate"), new RegExp(`${name} is mining coal`));
+      } finally {
+        fresh.resolve("Mined 1 coal ore.");
+        await second;
+      }
+      assert.doesNotMatch(formatCoordinationAdvice("Idle Teammate"), new RegExp(name));
+    } finally {
+      old.resolve("Mined 1 iron ore.");
+      await first;
+    }
+  }
 });

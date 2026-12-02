@@ -1,3 +1,5 @@
+import { stashItemMatches, stashWithdrawalMatchName } from "../skills/stash-item-match.js";
+
 // src/bot/bulletin.ts
 // Shared in-memory team board. All bots run in one Node.js process, so the
 // module singleton below is what every bot reads and writes. The structured
@@ -72,6 +74,13 @@ interface Timed<T> {
   timestamp: number;
 }
 
+interface ScopedSignalEvidence {
+  world: string;
+  stillAvailable: (now: number) => boolean;
+}
+type StoredOffer = Timed<ResourceOffer> & { evidence?: ScopedSignalEvidence };
+type StoredRequest = Timed<ResourceRequest> & { evidence?: ScopedSignalEvidence };
+
 const STALE_MS = 30_000;
 const REQUEST_TTL_MS = 120_000;
 const OFFER_TTL_MS = 120_000;
@@ -85,15 +94,14 @@ function canonical(value: string): string {
     .replace(/[\s-]+/g, "_");
 }
 
-/** "raw_iron", "iron_ore" and "iron" are the same request from the reader's view. */
-function resourceKey(value: string): string {
+/** Work claims describe a goal, where raw_iron and iron_ore may label the same task. */
+function workTargetKey(value: string): string {
   return canonical(value).replace(/^raw_/, "").replace(/_ore$/, "");
 }
 
-function sameResource(left: string, right: string): boolean {
-  const a = resourceKey(left);
-  const b = resourceKey(right);
-  return a.length > 0 && a === b;
+/** Stored offers are concrete items; only the request gets withdrawal aliases. */
+function matchesWithdrawal(offer: string, request: string): boolean {
+  return stashItemMatches(offer, stashWithdrawalMatchName(request));
 }
 
 function formatPosition(position: Vec3Like): string {
@@ -104,8 +112,8 @@ function formatPosition(position: Vec3Like): string {
 export class BulletinBoard {
   private readonly statuses = new Map<string, BotStatus>();
   private readonly claims = new Map<string, Timed<WorkClaim>>();
-  private readonly requests = new Map<string, Timed<ResourceRequest>[]>();
-  private readonly offers = new Map<string, Timed<ResourceOffer>[]>();
+  private readonly requests = new Map<string, StoredRequest[]>();
+  private readonly offers = new Map<string, StoredOffer[]>();
 
   /** Update this bot's entry after every decision cycle. */
   updateStatus(status: BotStatus): void {
@@ -142,9 +150,13 @@ export class BulletinBoard {
   }
 
   /** Publish what this bot is doing right now. A missing name or activity clears nothing. */
-  claimWork(name: string, claim: WorkClaim, now = Date.now()): void {
-    if (!name || !claim?.activity?.trim()) return;
-    this.claims.set(name, { value: { ...claim, activity: claim.activity.trim() }, timestamp: now });
+  claimWork(name: string, claim: WorkClaim, now = Date.now()): () => void {
+    if (!name || !claim?.activity?.trim()) return () => {};
+    const entry = { value: { ...claim, activity: claim.activity.trim() }, timestamp: now };
+    this.claims.set(name, entry);
+    return () => {
+      if (this.claims.get(name) === entry) this.claims.delete(name);
+    };
   }
 
   releaseWork(name: string): void {
@@ -162,114 +174,127 @@ export class BulletinBoard {
   }
 
   /** One active request per resource per bot; a new request replaces the old one. */
-  requestResource(name: string, request: ResourceRequest, now = Date.now()): void {
-    const key = resourceKey(request?.resource ?? "");
+  requestResource(name: string, request: ResourceRequest, now = Date.now(), evidence?: ScopedSignalEvidence): void {
+    const key = (request?.resource ?? "").trim();
     if (!name || !key) return;
-    const kept = (this.requests.get(name) ?? []).filter((entry) => resourceKey(entry.value.resource) !== key);
-    kept.push({ value: { ...request, resource: request.resource.trim() }, timestamp: now });
+    const kept = (this.requests.get(name) ?? []).filter((entry) => entry.value.resource !== key);
+    kept.push({ value: { ...request, resource: request.resource.trim() }, timestamp: now, evidence });
     this.requests.set(name, kept);
   }
 
   clearResourceRequest(name: string, resource: string): void {
-    const key = resourceKey(resource);
+    const key = resource.trim();
     const entries = this.requests.get(name);
     if (!entries) return;
-    const kept = entries.filter((entry) => resourceKey(entry.value.resource) !== key);
+    const kept = entries.filter((entry) => entry.value.resource !== key);
     if (kept.length) this.requests.set(name, kept);
     else this.requests.delete(name);
   }
 
   /** One active offer per resource per bot; the newest count and location win. */
-  offerResource(name: string, offer: ResourceOffer, now = Date.now()): void {
-    const key = resourceKey(offer?.resource ?? "");
+  offerResource(name: string, offer: ResourceOffer, now = Date.now(), evidence?: ScopedSignalEvidence): void {
+    const key = (offer?.resource ?? "").trim();
     if (!name || !key) return;
-    const kept = (this.offers.get(name) ?? []).filter((entry) => resourceKey(entry.value.resource) !== key);
-    kept.push({ value: { ...offer, resource: offer.resource.trim() }, timestamp: now });
+    const kept = (this.offers.get(name) ?? []).filter((entry) => entry.value.resource !== key);
+    kept.push({ value: { ...offer, resource: offer.resource.trim() }, timestamp: now, evidence });
     this.offers.set(name, kept);
   }
 
   clearResourceOffer(name: string, resource: string): void {
-    const key = resourceKey(resource);
+    const key = resource.trim();
     const entries = this.offers.get(name);
     if (!entries) return;
-    const kept = entries.filter((entry) => resourceKey(entry.value.resource) !== key);
+    const kept = entries.filter((entry) => entry.value.resource !== key);
     if (kept.length) this.offers.set(name, kept);
     else this.offers.delete(name);
   }
 
-  private freshRequests(now: number): Array<{ name: string; request: ResourceRequest }> {
-    const result: Array<{ name: string; request: ResourceRequest }> = [];
+  private freshRequests(now: number, world?: string) {
+    const result: Array<{ name: string; request: ResourceRequest; scoped: boolean }> = [];
     for (const [name, entries] of this.requests) {
-      const fresh = entries.filter((entry) => now - entry.timestamp <= REQUEST_TTL_MS);
+      const fresh = entries.filter(
+        (entry) => now - entry.timestamp <= REQUEST_TTL_MS && (!entry.evidence || entry.evidence.stillAvailable(now)),
+      );
       if (fresh.length) this.requests.set(name, fresh);
       else this.requests.delete(name);
-      for (const entry of fresh) result.push({ name, request: entry.value });
+      for (const entry of fresh) {
+        if (!entry.evidence || entry.evidence.world === world)
+          result.push({ name, request: entry.value, scoped: !!entry.evidence });
+      }
     }
     return result;
   }
 
-  private freshOffers(now: number): Array<{ name: string; offer: ResourceOffer }> {
-    const result: Array<{ name: string; offer: ResourceOffer }> = [];
+  private freshOffers(now: number, world?: string) {
+    const result: Array<{ name: string; offer: ResourceOffer; scoped: boolean }> = [];
     for (const [name, entries] of this.offers) {
-      const fresh = entries.filter((entry) => now - entry.timestamp <= OFFER_TTL_MS);
+      const fresh = entries.filter(
+        (entry) =>
+          now >= entry.timestamp &&
+          now - entry.timestamp <= OFFER_TTL_MS &&
+          (!entry.evidence || entry.evidence.stillAvailable(now)),
+      );
       if (fresh.length) this.offers.set(name, fresh);
       else this.offers.delete(name);
-      for (const entry of fresh) result.push({ name, offer: entry.value });
+      for (const entry of fresh) {
+        if (!entry.evidence || entry.evidence.world === world)
+          result.push({ name, offer: entry.value, scoped: !!entry.evidence });
+      }
     }
     return result;
   }
 
   /** All coordination signals relevant to one bot, with expired entries pruned. */
-  snapshot(excludeName: string, now = Date.now()): CoordinationSnapshot {
+  snapshot(excludeName: string, now = Date.now(), world?: string): CoordinationSnapshot {
     const duplicates: DuplicateWork[] = [];
     const ownClaim = this.getWorkClaim(excludeName, now);
-    const ownTarget = ownClaim?.target ? resourceKey(ownClaim.target) : "";
+    const ownTarget = ownClaim?.target ? workTargetKey(ownClaim.target) : "";
     if (ownClaim && ownTarget) {
       for (const [name, entry] of this.claims) {
         if (name === excludeName || now - entry.timestamp > STALE_MS) continue;
         const other = entry.value;
         if (canonical(other.activity) !== canonical(ownClaim.activity)) continue;
-        if (!other.target || resourceKey(other.target) !== ownTarget) continue;
+        if (!other.target || workTargetKey(other.target) !== ownTarget) continue;
         duplicates.push({ name, claim: other });
       }
     }
 
-    const allRequests = this.freshRequests(now);
+    const allRequests = this.freshRequests(now, world);
     const requests = allRequests.filter((entry) => entry.name !== excludeName);
     const myRequests = allRequests.filter((entry) => entry.name === excludeName);
-    const offers = this.freshOffers(now);
+    const offers = this.freshOffers(now, world);
     const myOffers = offers.filter((entry) => entry.name === excludeName);
     const otherOffers = offers.filter((entry) => entry.name !== excludeName);
 
     const handoffs: Handoff[] = [];
     const seen = new Set<string>();
     const addHandoff = (from: string, to: string, offer: ResourceOffer, request: ResourceRequest): void => {
-      const key = `${from}|${to}|${resourceKey(request.resource)}`;
+      const key = `${from}|${to}|${request.resource}`;
       if (seen.has(key)) return;
       seen.add(key);
       handoffs.push({ from, to, resource: request.resource, offer, request });
     };
     for (const offer of otherOffers) {
       for (const request of myRequests) {
-        if (sameResource(offer.offer.resource, request.request.resource)) {
+        if ((!offer.scoped || request.scoped) && matchesWithdrawal(offer.offer.resource, request.request.resource)) {
           addHandoff(offer.name, excludeName, offer.offer, request.request);
         }
       }
     }
     for (const request of requests) {
       for (const offer of myOffers) {
-        if (sameResource(offer.offer.resource, request.request.resource)) {
+        if ((!offer.scoped || request.scoped) && matchesWithdrawal(offer.offer.resource, request.request.resource)) {
           addHandoff(excludeName, request.name, offer.offer, request.request);
         }
       }
     }
 
-    return { duplicates, handoffs, requests };
+    return { duplicates, handoffs, requests: requests.map(({ name, request }) => ({ name, request })) };
   }
 
   /** Structured prompt addition: what teammates need, where work overlaps, what can be handed over. */
-  formatCoordinationAdvice(excludeName: string, now = Date.now()): string {
-    const { duplicates, handoffs, requests } = this.snapshot(excludeName, now);
+  formatCoordinationAdvice(excludeName: string, now = Date.now(), world?: string): string {
+    const { duplicates, handoffs, requests } = this.snapshot(excludeName, now, world);
     const sections: string[] = [];
 
     if (requests.length) {
@@ -290,6 +315,16 @@ export class BulletinBoard {
         );
       sections.push(`AVOID DUPLICATE WORK:\n${lines.join("\n")}`);
     }
+
+    const duplicateNames = new Set(duplicates.map(({ name }) => name));
+    const activeWork = [...this.claims.keys()]
+      .filter((name) => name !== excludeName && !duplicateNames.has(name))
+      .flatMap((name) => {
+        const claim = this.getWorkClaim(name, now);
+        return claim?.target ? [`- ${name} is ${claim.activity} ${claim.target}`] : [];
+      })
+      .slice(0, MAX_ADVICE_LINES);
+    if (activeWork.length) sections.push(`ACTIVE TEAM WORK:\n${activeWork.join("\n")}`);
 
     if (handoffs.length) {
       const lines = handoffs
@@ -397,18 +432,26 @@ export const getBotStatus = (name: string): BotStatus | undefined => defaultBoar
 export const getTeamStatus = (excludeName: string): BotStatus[] => defaultBoard.getTeamStatus(excludeName);
 export const formatTeamBulletin = (excludeName: string, now = Date.now()): string =>
   defaultBoard.formatTeamBulletin(excludeName, now);
-export const claimWork = (name: string, claim: WorkClaim, now = Date.now()): void =>
+export const claimWork = (name: string, claim: WorkClaim, now = Date.now()): (() => void) =>
   defaultBoard.claimWork(name, claim, now);
 export const releaseWork = (name: string): void => defaultBoard.releaseWork(name);
-export const requestResource = (name: string, request: ResourceRequest, now = Date.now()): void =>
-  defaultBoard.requestResource(name, request, now);
+export const requestResource = (
+  name: string,
+  request: ResourceRequest,
+  now = Date.now(),
+  evidence?: ScopedSignalEvidence,
+): void => defaultBoard.requestResource(name, request, now, evidence);
 export const clearResourceRequest = (name: string, resource: string): void =>
   defaultBoard.clearResourceRequest(name, resource);
-export const offerResource = (name: string, offer: ResourceOffer, now = Date.now()): void =>
-  defaultBoard.offerResource(name, offer, now);
+export const offerResource = (
+  name: string,
+  offer: ResourceOffer,
+  now = Date.now(),
+  evidence?: ScopedSignalEvidence,
+): void => defaultBoard.offerResource(name, offer, now, evidence);
 export const clearResourceOffer = (name: string, resource: string): void =>
   defaultBoard.clearResourceOffer(name, resource);
-export const getCoordinationSnapshot = (excludeName: string, now = Date.now()): CoordinationSnapshot =>
-  defaultBoard.snapshot(excludeName, now);
-export const formatCoordinationAdvice = (excludeName: string, now = Date.now()): string =>
-  defaultBoard.formatCoordinationAdvice(excludeName, now);
+export const getCoordinationSnapshot = (excludeName: string, now = Date.now(), world?: string): CoordinationSnapshot =>
+  defaultBoard.snapshot(excludeName, now, world);
+export const formatCoordinationAdvice = (excludeName: string, now = Date.now(), world?: string): string =>
+  defaultBoard.formatCoordinationAdvice(excludeName, now, world);
