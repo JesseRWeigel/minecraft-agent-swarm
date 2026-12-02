@@ -689,6 +689,55 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_cli_counts_only_post_reset_craft_and_handoff_events(self):
+        cases = (
+            ("iron-pickaxe-baseline-11", "observed_crafts", "craft_evidence_missing"),
+            ("handoff-baseline-44", "observed_transfers", "transfer_evidence_missing"),
+        )
+        for run_id, field, reason in cases:
+            for mode in ("stale_only", "stale_and_new", "malformed_reset"):
+                with self.subTest(run_id=run_id, mode=mode), tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    self.copy_fixture(root)
+                    path = root / "observations.json"
+                    observations = json.loads(path.read_text())
+                    row = next(run for run in observations["runs"] if run["run_id"] == run_id)
+                    events = row["final_state"][field]
+                    row["initial_state"][field] = copy.deepcopy(events)
+                    if mode == "stale_and_new":
+                        events.extend(dict(event, event_id=event["event_id"] + "-new") for event in events[:])
+                    elif mode == "malformed_reset":
+                        del row["initial_state"][field][0]["event_id"]
+                    self.write_json(path, observations)
+                    self.rehash_observations(root)
+                    output = root / "report.json"
+                    result = subprocess.run(
+                        [
+                            sys.executable, "-m", "tools.benchmark.runner", "run",
+                            "--manifest", str(root / "experiment.json"),
+                            "--output", str(output),
+                        ],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                    )
+                    if mode == "malformed_reset":
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(f"initial_state.{field}[0].event_id", result.stderr)
+                        self.assertFalse(output.exists())
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(output.read_text())
+                    scored = next(run for run in report["runs"] if run["run_id"] == run_id)
+                    if mode == "stale_only":
+                        self.assertEqual((scored["status"], scored["reason_code"]), ("failed", reason))
+                    else:
+                        self.assertEqual(scored["status"], "completed")
+                        evidence = scored["predicate"]["evidence"]
+                        if field == "observed_crafts":
+                            self.assertEqual(evidence["observed_crafted_count"], events[-1]["count"])
+                            self.assertEqual(evidence["matching_event_ids"], [events[-1]["event_id"]])
+                        else:
+                            self.assertEqual(evidence["observed_transfer_count"], events[-1]["count"])
+
     def test_cli_validates_and_writes_report_without_live_commands(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "report.json"

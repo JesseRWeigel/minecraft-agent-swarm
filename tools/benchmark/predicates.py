@@ -200,6 +200,26 @@ def _acquire(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRes
     )
 
 
+def _reset_event_ids(initial: dict[str, Any], field: str) -> set[str]:
+    """Identify earlier observations when a reset includes the observer stream."""
+    if field not in initial:
+        return set()
+    events = initial[field]
+    label = f"initial_state.{field}"
+    if not isinstance(events, list):
+        raise PredicateError(f"{label} must be an array")
+    ids: set[str] = set()
+    for index, event in enumerate(events):
+        event_label = f"{label}[{index}]"
+        if not isinstance(event, dict):
+            raise PredicateError(f"{event_label} must be an object")
+        event_id = _name(event, "event_id", event_label)
+        if event_id in ids:
+            raise PredicateError(f"{label} contains a duplicate event_id: {event_id}")
+        ids.add(event_id)
+    return ids
+
+
 def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResult:
     goal = _goal(scenario)
     actor = _name(goal, "actor")
@@ -227,6 +247,7 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
         return PredicateResult(False, "missing_observation", evidence)
     if not isinstance(crafts, list):
         raise PredicateError("observed_crafts must be an array")
+    reset_ids = _reset_event_ids(initial, "observed_crafts")
     seen: set[str] = set()
     matching: list[str] = []
     crafted_count = 0
@@ -243,7 +264,7 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
             _name(event, field, label)
             for field in ("observer_id", "actor", "recipe", "item")
         )
-        if key == (observer_id, actor, recipe, item):
+        if event_id not in reset_ids and key == (observer_id, actor, recipe, item):
             matching.append(event_id)
             crafted_count += event_count
     evidence["matching_event_ids"] = sorted(matching)
@@ -256,6 +277,7 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
 
 
 def _observed_transfer_count(
+    initial: dict[str, Any],
     final: Any,
     donor: str,
     recipient: str,
@@ -267,6 +289,7 @@ def _observed_transfer_count(
     transfers = final.get("observed_transfers")
     if not isinstance(transfers, list):
         return None
+    reset_ids = _reset_event_ids(initial, "observed_transfers")
     total = 0
     event_ids: set[str] = set()
     for index, value in enumerate(transfers):
@@ -288,7 +311,7 @@ def _observed_transfer_count(
             _name(value, field, label)
             for field in ("observer_id", "donor", "recipient", "item")
         )
-        if key == (observer_id, donor, recipient, item):
+        if event_id not in reset_ids and key == (observer_id, donor, recipient, item):
             total += count
     return total
 
@@ -331,7 +354,7 @@ def _handoff(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRes
             },
         )
     observed_count = _observed_transfer_count(
-        final, donor, recipient, item, observer_id
+        initial, final, donor, recipient, item, observer_id
     )
     if observed_count is None:
         return PredicateResult(
