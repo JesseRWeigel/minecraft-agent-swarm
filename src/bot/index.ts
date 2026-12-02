@@ -1,3 +1,4 @@
+import { trackStashSession } from "./stash-session.js";
 import mineflayer from "mineflayer";
 import { applyStartupGamerules } from "./startup-gamerules.js";
 import { STASH_POS } from "./role.js";
@@ -111,6 +112,7 @@ export async function createBot(events: BrainEvents, roleConfig: BotRoleConfig =
     checkTimeoutInterval: 120_000,
   });
 
+  trackStashSession(bot, config.mc.host, config.mc.port);
   registerBotMemory(bot, memStore);
 
   // Base height, for the furniture placement guard. Bots were placing chests and
