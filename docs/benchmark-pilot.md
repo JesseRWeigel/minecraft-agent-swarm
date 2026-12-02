@@ -47,6 +47,8 @@ Five bounded predicates operate only on observed initial and final state:
 - shared_resource_handoff requires distinct donor and recipient actors, matching inventory movement for the named item, and an independently observed transfer event bound to donor, recipient, item, observer, and count. Duplicate transfer event IDs or missing or malformed transfer identities are invalid; they do not become scored negatives. Coincidental inventory changes or moving a different item cannot satisfy the goal.
 - recover_after_injected_failure requires one independently observed injection with the declared actor, kind, step, and interruption outcome; a separately observed recovery attempt linked to that injection; a recovered outcome; the declared final operational state; and recovery latency within the fixed limit. Missing observer streams are missing telemetry. An empty stream, an unlinked attempt, a failed outcome, or a late recovery fails the predicate.
 
+For craft and handoff, an event ID present in the initial snapshot is pre-reset evidence and does not count toward the target, even if repeated in the final snapshot. A supplied reset event stream must be an array of objects with unique, nonempty event IDs. A missing reset stream is compatible with a trial-scoped observer that only records post-reset events; cumulative observers must include their reset event IDs.
+
 An initially fulfilled inventory or location goal becomes invalid_initial; it never receives completion credit. Missing predicate observations become missing_telemetry. The fixture includes a foreign-item handoff, an initially met goal, prose claiming success despite a failed position predicate, and prose claiming recovery when the evaluator observed no recovery attempt.
 
 Run status is one of:
