@@ -738,6 +738,65 @@ class RunnerTests(unittest.TestCase):
                         else:
                             self.assertEqual(evidence["observed_transfer_count"], events[-1]["count"])
 
+    def test_cli_counts_only_post_reset_recovery_events(self):
+        cases = (
+            ("stale_injection", "failed", "injection_not_observed"),
+            ("stale_attempt", "failed", "recovery_attempt_not_observed"),
+            ("fresh_pair", "completed", "observed_recovery_after_injection"),
+            ("malformed_injections", None, "initial_state.observed_injections"),
+            ("malformed_attempts", None, "initial_state.observed_recovery_attempts"),
+        )
+        for mode, status, reason in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                row = next(
+                    run for run in observations["runs"]
+                    if run["run_id"] == "recover-coordination-11"
+                )
+                initial, final = row["initial_state"], row["final_state"]
+                injections = final["observed_injections"]
+                attempts = final["observed_recovery_attempts"]
+                if mode in ("stale_injection", "fresh_pair"):
+                    initial["observed_injections"] = copy.deepcopy(injections)
+                if mode in ("stale_attempt", "fresh_pair"):
+                    initial["observed_recovery_attempts"] = copy.deepcopy(attempts)
+                if mode == "fresh_pair":
+                    injections.append(dict(injections[0], event_id="fresh-inject"))
+                    attempts.append(dict(
+                        attempts[0], event_id="fresh-attempt", injection_event_id="fresh-inject"
+                    ))
+                elif mode == "malformed_injections":
+                    initial["observed_injections"] = [dict(injections[0], event_id="")]
+                elif mode == "malformed_attempts":
+                    initial["observed_recovery_attempts"] = [attempts[0], attempts[0]]
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [
+                        sys.executable, "-m", "tools.benchmark.runner", "run",
+                        "--manifest", str(root / "experiment.json"),
+                        "--output", str(output),
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                if status is None:
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertFalse(output.exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(output.read_text())
+                scored = next(run for run in report["runs"] if run["run_id"] == row["run_id"])
+                self.assertEqual((scored["status"], scored["reason_code"]), (status, reason))
+                if mode == "fresh_pair":
+                    evidence = scored["predicate"]["evidence"]
+                    self.assertEqual(evidence["injection_event_id"], "fresh-inject")
+                    self.assertEqual(evidence["recovery_event_id"], "fresh-attempt")
+
     def test_cli_validates_and_writes_report_without_live_commands(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "report.json"
