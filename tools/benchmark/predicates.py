@@ -411,6 +411,8 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
     if not isinstance(injections, list) or not isinstance(attempts, list):
         return PredicateResult(False, "missing_observation", {"actor": actor})
 
+    reset_injections = _reset_event_ids(initial, "observed_injections")
+    reset_attempts = _reset_event_ids(initial, "observed_recovery_attempts")
     injection_ids: set[str] = set()
     matching_injections: list[tuple[dict[str, Any], float]] = []
     for index, value in enumerate(injections):
@@ -426,7 +428,8 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         for field in ("actor", "kind", "outcome"):
             _name(value, field, label)
         if (
-            value["actor"] == actor
+            event_id not in reset_injections
+            and value["actor"] == actor
             and value["kind"] == injection_kind
             and value["outcome"] == injection_outcome
             and at_step == injection_step
@@ -463,7 +466,11 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
             _name(value, field, label)
         if finished_at < started_at:
             raise PredicateError(f"{label} finishes before it starts")
-        if value["actor"] == actor and value["injection_event_id"] == injection["event_id"]:
+        if (
+            event_id not in reset_attempts
+            and value["actor"] == actor
+            and value["injection_event_id"] == injection["event_id"]
+        ):
             if started_at < injection_time:
                 raise PredicateError(f"{label} starts before its linked injection")
             linked_attempts.append((value, started_at, finished_at))
