@@ -284,7 +284,7 @@ def _validate_main(manifest: dict[str, Any]) -> tuple[dict[str, str], ...]:
     _require_schema(manifest, "experiment")
     _require_id(manifest, "benchmark_id", "experiment")
     adapter = manifest.get("adapter")
-    if adapter not in _ALLOWED_ADAPTERS:
+    if not isinstance(adapter, str) or adapter not in _ALLOWED_ADAPTERS:
         raise ManifestError("experiment.adapter must be mock or replay")
 
     code = _expect_object(manifest.get("code"), "experiment.code")
@@ -303,13 +303,16 @@ def _validate_main(manifest: dict[str, Any]) -> tuple[dict[str, str], ...]:
     if set(budgets) != _BUDGET_FIELDS:
         raise ManifestError(f"experiment.budgets must contain exactly {sorted(_BUDGET_FIELDS)}")
     for field, value in budgets.items():
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value <= 0
-        ):
-            raise ManifestError(f"experiment.budgets.{field} must be positive")
+        message = f"experiment.budgets.{field} must be positive and finite"
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ManifestError(message)
+        # JSON integers may be too large for the float conversion in isfinite.
+        try:
+            finite = math.isfinite(value)
+        except OverflowError as exc:
+            raise ManifestError(message) from exc
+        if not finite:
+            raise ManifestError(message)
         if field != "timeout_seconds" and not isinstance(value, int):
             raise ManifestError(f"experiment.budgets.{field} must be an integer")
 
@@ -340,7 +343,7 @@ def _validate_main(manifest: dict[str, Any]) -> tuple[dict[str, str], ...]:
             raise ManifestError(f"duplicate condition id: {condition_id}")
         ids.add(condition_id)
         kind = condition.get("kind")
-        if kind not in _ALLOWED_CONDITION_KINDS:
+        if not isinstance(kind, str) or kind not in _ALLOWED_CONDITION_KINDS:
             raise ManifestError(f"condition[{index}].kind is unsupported")
         baseline_count += kind == "baseline"
     if baseline_count != 1:
