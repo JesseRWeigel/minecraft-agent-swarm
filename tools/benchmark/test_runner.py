@@ -615,6 +615,40 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchmarkError, "duplicate run"):
                 run_benchmark(root / "experiment.json")
 
+    def test_cli_reports_invalid_experiment_controls_without_a_traceback(self):
+        cases = (
+            (("adapter",), ["mock"], "experiment.adapter"),
+            (("adapter",), {}, "experiment.adapter"),
+            (("conditions", 0, "kind"), ["baseline"], "condition[0].kind"),
+            (("conditions", 0, "kind"), {}, "condition[0].kind"),
+            (("budgets", "timeout_seconds"), 10**400, "experiment.budgets.timeout_seconds"),
+            (("budgets", "max_steps"), 10**400, "experiment.budgets.max_steps"),
+        )
+        for path, value, diagnostic in cases:
+            with self.subTest(path=path, value_type=type(value).__name__), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                manifest_path = root / "experiment.json"
+                manifest = json.loads(manifest_path.read_text())
+                field = manifest
+                for key in path[:-1]:
+                    field = field[key]
+                field[path[-1]] = value
+                self.write_json(manifest_path, manifest)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [
+                        sys.executable, "-m", "tools.benchmark.runner", "run",
+                        "--manifest", str(manifest_path), "--output", str(output),
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertTrue(result.stderr.startswith("benchmark error: "))
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(output.exists())
+
     def test_cli_identifies_malformed_observation_without_writing_report(self):
         cases = (
             ("execution_status", {}, "execution_status"),
