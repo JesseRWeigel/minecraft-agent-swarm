@@ -797,6 +797,44 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(evidence["injection_event_id"], "fresh-inject")
                     self.assertEqual(evidence["recovery_event_id"], "fresh-attempt")
 
+    def test_cli_recovery_evidence_is_stable_when_attempts_tie(self):
+        evidence = []
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                row = next(run for run in observations["runs"]
+                           if run["run_id"] == "recover-coordination-11")
+                final = row["final_state"]
+                attempt = final["observed_recovery_attempts"][0]
+                candidates = [
+                    dict(attempt, event_id="c-later-start",
+                         started_at_ms=attempt["started_at_ms"] + 1),
+                    dict(attempt, event_id="b-earlier-start"),
+                    dict(attempt, event_id="a-earlier-start"),
+                    dict(attempt, event_id="d-later-finish",
+                         finished_at_ms=attempt["finished_at_ms"] + 1),
+                ]
+                final["observed_recovery_attempts"] = candidates[::-1] if reverse else candidates
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [sys.executable, "-m", "tools.benchmark.runner", "run",
+                     "--manifest", str(root / "experiment.json"), "--output", str(output)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(output.read_text())
+                scored = next(run for run in report["runs"] if run["run_id"] == row["run_id"])
+                self.assertEqual(scored["status"], "completed")
+                evidence.append(scored["predicate"]["evidence"])
+
+        self.assertEqual(evidence[0], evidence[1])
+        self.assertEqual(evidence[0]["recovery_event_id"], "a-earlier-start")
+
     def test_cli_validates_and_writes_report_without_live_commands(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "report.json"

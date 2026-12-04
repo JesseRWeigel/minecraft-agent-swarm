@@ -492,7 +492,10 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
                 "observed_outcomes": sorted({entry[0]["outcome"] for entry in linked_attempts}),
             },
         )
-    attempt, started_at, finished_at = min(recovered, key=lambda entry: entry[2])
+    # Keep equal-resolution timestamps from making evidence depend on input order.
+    attempt, started_at, finished_at = min(
+        recovered, key=lambda entry: (entry[2], entry[1], entry[0]["event_id"])
+    )
     latency = finished_at - injection_time
     attempt_duration = finished_at - started_at
     evidence = {
