@@ -199,6 +199,23 @@ class RunnerTests(unittest.TestCase):
                 group["completion_rate"], round(group["completed"] / group["trials"], 6)
             )
 
+    def test_task_headroom_cannot_treat_unscored_trials_as_known_failures(self):
+        report = run_benchmark(FIXTURE)
+        groups = {
+            (group["condition_id"], group["scenario_id"]): group
+            for group in report["summary"]["condition_scenario"]
+        }
+        # Same 25% planned completion, but only the fully scored task rules
+        # out 50% on this matrix. Neither case establishes population headroom.
+        for scenario, upper in (("acquire", 0.25), ("navigate", 0.5), ("iron-pickaxe", 0.75)):
+            with self.subTest(scenario=scenario):
+                group = groups["baseline", scenario]
+                self.assertEqual(group["completion_rate"], 0.25)
+                self.assertEqual(group["unscored_completion_sensitivity"], {
+                    "lower": 0.25,
+                    "upper": upper,
+                })
+
     def test_condition_and_seed_totals_show_scored_coverage_from_trial_statuses(self):
         report = run_benchmark(FIXTURE)
         saw_unscored = False
@@ -222,6 +239,10 @@ class RunnerTests(unittest.TestCase):
                     group["scored_completion_rate"], round(completed / scored, 6) if scored else None
                 )
                 self.assertEqual(group["completion_rate"], round(completed / len(matching), 6))
+                self.assertEqual(group["unscored_completion_sensitivity"], {
+                    "lower": group["completion_rate"],
+                    "upper": round((completed + len(matching) - scored) / len(matching), 6),
+                })
         self.assertTrue(saw_unscored)
 
     def test_task_breakdown_does_not_fabricate_rate_when_nothing_scored(self):
@@ -250,6 +271,10 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(group["status_counts"], {"missing_telemetry": 4})
             self.assertEqual(group["completion_rate"], 0.0)
             self.assertIsNone(group["scored_completion_rate"])
+            self.assertEqual(group["unscored_completion_sensitivity"], {
+                "lower": 0.0,
+                "upper": 1.0,
+            })
 
     def test_report_records_checked_evaluator_fingerprints_without_fake_controller_commit(self):
         report = run_benchmark(FIXTURE)

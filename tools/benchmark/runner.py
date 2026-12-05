@@ -304,6 +304,12 @@ def _completion_summary(counts: Counter[str]) -> dict[str, Any]:
         "completion_rate": round(completed / trials, 6) if trials else None,
         "scored_trials": scored,
         "scored_completion_rate": round(completed / scored, 6) if scored else None,
+        # Hold adjudicated outcomes fixed and let each unscored trial be
+        # either a completion or a noncompletion in the planned matrix.
+        "unscored_completion_sensitivity": {
+            "lower": round(completed / trials, 6) if trials else None,
+            "upper": round((completed + trials - scored) / trials, 6) if trials else None,
+        },
         "status_counts": dict(sorted(counts.items())),
     }
 
