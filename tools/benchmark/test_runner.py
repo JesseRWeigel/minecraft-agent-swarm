@@ -888,6 +888,42 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(evidence["injection_event_id"], "fresh-inject")
                     self.assertEqual(evidence["recovery_event_id"], "fresh-attempt")
 
+    def test_cli_rejects_malformed_attempts_even_without_matching_injection(self):
+        cases = (
+            ("duplicate", "duplicate observed recovery event_id"),
+            ("missing_identity", "injection_event_id"),
+            ("reversed_time", "finishes before it starts"),
+        )
+        for mode, error in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                row = next(run for run in observations["runs"]
+                           if run["run_id"] == "recover-coordination-11")
+                final = row["final_state"]
+                final["observed_injections"] = []
+                attempt = final["observed_recovery_attempts"][0]
+                if mode == "duplicate":
+                    final["observed_recovery_attempts"].append(dict(attempt))
+                elif mode == "missing_identity":
+                    del attempt["injection_event_id"]
+                else:
+                    attempt["finished_at_ms"] = attempt["started_at_ms"] - 1
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [sys.executable, "-m", "tools.benchmark.runner", "run",
+                     "--manifest", str(root / "experiment.json"), "--output", str(output)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(row["run_id"], result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(output.exists())
+
     def test_cli_recovery_evidence_is_stable_when_attempts_tie(self):
         evidence = []
         for reverse in (False, True):
