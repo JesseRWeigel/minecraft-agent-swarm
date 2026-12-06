@@ -435,21 +435,12 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
             and at_step == injection_step
         ):
             matching_injections.append((value, observed_at))
-    if not matching_injections:
-        return PredicateResult(
-            False,
-            "injection_not_observed",
-            {
-                "actor": actor,
-                "injection_kind": injection_kind,
-                "injection_step": injection_step,
-                "injection_outcome": injection_outcome,
-            },
-        )
-    if len(matching_injections) != 1:
+    if len(matching_injections) > 1:
         raise PredicateError("recovery predicate requires exactly one matching injection")
-    injection, injection_time = matching_injections[0]
+    match = matching_injections[0] if matching_injections else None
 
+    # A missing injection does not excuse malformed records in the supplied
+    # attempt stream. Validate the records before returning an unscored result.
     attempt_ids: set[str] = set()
     linked_attempts: list[tuple[dict[str, Any], float, float]] = []
     for index, value in enumerate(attempts):
@@ -467,13 +458,26 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         if finished_at < started_at:
             raise PredicateError(f"{label} finishes before it starts")
         if (
-            event_id not in reset_attempts
+            match is not None
+            and event_id not in reset_attempts
             and value["actor"] == actor
-            and value["injection_event_id"] == injection["event_id"]
+            and value["injection_event_id"] == match[0]["event_id"]
         ):
-            if started_at < injection_time:
+            if started_at < match[1]:
                 raise PredicateError(f"{label} starts before its linked injection")
             linked_attempts.append((value, started_at, finished_at))
+    if match is None:
+        return PredicateResult(
+            False,
+            "injection_not_observed",
+            {
+                "actor": actor,
+                "injection_kind": injection_kind,
+                "injection_step": injection_step,
+                "injection_outcome": injection_outcome,
+            },
+        )
+    injection, injection_time = match
     if not linked_attempts:
         return PredicateResult(
             False,
