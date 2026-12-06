@@ -247,6 +247,13 @@ def _classify(
     budget_failure = _budget_failure(steps, metrics, budgets)
     if budget_failure is not None:
         return *budget_failure, predicate, metrics
+    # A trial that reached the scheduled step without a verified injection
+    # cannot demonstrate whether the agent failed to recover from it.
+    if (
+        predicate.reason == "injection_not_observed"
+        and steps >= predicate.evidence["injection_step"]
+    ):
+        return "missing_telemetry", predicate.reason, predicate, metrics
     if predicate.passed:
         return "completed", predicate.reason, predicate, metrics
     return "failed", predicate.reason, predicate, metrics

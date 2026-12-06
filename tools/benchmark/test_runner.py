@@ -554,6 +554,38 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual((summary["trials"], summary["scored_trials"], summary["completed"]),
                              (4, 3, 3))
 
+    def test_unobserved_recovery_injection_is_unscored_only_after_reaching_its_step(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            path = root / "observations.json"
+            observations = json.loads(path.read_text())
+            scenarios = {
+                "recover-coordination-11": (2, "completed", "failed", "injection_not_observed"),
+                "recover-coordination-22": (3, "completed", "missing_telemetry", "injection_not_observed"),
+                "recover-coordination-33": (8, "interrupted", "interrupted", "execution_interrupted"),
+                "recover-coordination-44": (21, "completed", "failed", "step_budget_exceeded"),
+            }
+            for row in observations["runs"]:
+                if row["run_id"] in scenarios:
+                    row["steps"], row["execution_status"], _, _ = scenarios[row["run_id"]]
+                    row["final_state"]["observed_injections"] = []
+                    row["final_state"]["observed_recovery_attempts"] = []
+            self.write_json(path, observations)
+            self.rehash_observations(root)
+
+            report = run_benchmark(root / "experiment.json")
+            rows = {row["run_id"]: row for row in report["runs"]}
+            for run_id, (_, _, status, reason) in scenarios.items():
+                with self.subTest(run_id=run_id):
+                    self.assertEqual((rows[run_id]["status"], rows[run_id]["reason_code"]),
+                                     (status, reason))
+            summary = next(
+                row for row in report["summary"]["condition_scenario"]
+                if row["condition_id"] == "coordination" and row["scenario_id"] == "recover"
+            )
+            self.assertEqual((summary["trials"], summary["scored_trials"]), (4, 2))
+
     def test_recovery_latency_cannot_exceed_entire_trial_duration(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -799,7 +831,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_cli_counts_only_post_reset_recovery_events(self):
         cases = (
-            ("stale_injection", "failed", "injection_not_observed"),
+            ("stale_injection", "missing_telemetry", "injection_not_observed"),
             ("stale_attempt", "failed", "recovery_attempt_not_observed"),
             ("fresh_pair", "completed", "observed_recovery_after_injection"),
             ("malformed_injections", None, "initial_state.observed_injections"),
