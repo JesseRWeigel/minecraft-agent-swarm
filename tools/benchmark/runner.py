@@ -226,15 +226,19 @@ def _classify(
         return "missing_telemetry", "budget_measurement_missing", predicate, metrics
     if predicate.reason == "missing_observation":
         return "missing_telemetry", "predicate_observation_missing", predicate, metrics
-    # Recovery can only claim an observed injection at a step this trial
-    # actually reached. The predicate itself does not have the run step count.
-    if scenario["task"] == "recover_after_injected_failure" and predicate.passed:
-        if predicate.evidence["injection_step"] > steps:
+    # Contradictory recovery telemetry cannot prove either success or failure.
+    # Only check the step if the predicate actually matched an injection.
+    if scenario["task"] == "recover_after_injected_failure":
+        if (
+            "injection_event_id" in predicate.evidence
+            and predicate.evidence["injection_step"] > steps
+        ):
             return "missing_telemetry", "recovery_injection_beyond_reported_steps", predicate, metrics
         wall_time = metrics["runtime_resources"]["wall_time_ms"]
         assert wall_time is not None  # verified above
         # Compare durations, not wall-clock timestamps with different origins.
-        if predicate.evidence["recovery_latency_ms"] > wall_time:
+        latency = predicate.evidence.get("recovery_latency_ms")
+        if latency is not None and latency > wall_time:
             return "missing_telemetry", "recovery_latency_beyond_trial_duration", predicate, metrics
     if predicate.reason in {"goal_already_met", "craft_output_present_at_reset"}:
         return "invalid_initial", predicate.reason, predicate, metrics

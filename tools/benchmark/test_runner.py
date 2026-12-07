@@ -609,6 +609,53 @@ class RunnerTests(unittest.TestCase):
             )
             self.assertEqual(rows[boundary]["status"], "completed")
 
+    def test_cli_does_not_score_failed_recovery_from_contradictory_observations(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            path = root / "observations.json"
+            observations = json.loads(path.read_text())
+            early = "recover-baseline-11"  # Observed injection, no linked attempt.
+            short = "recover-baseline-33"  # Linked recovery after the deadline.
+            control = "recover-baseline-22"  # Failed attempt with consistent evidence.
+            for row in observations["runs"]:
+                if row["run_id"] == early:
+                    row["steps"] = 2  # Observer claims step 3.
+                elif row["run_id"] == short:
+                    row["metrics"]["runtime_resources"]["wall_time_ms"] = 5999  # Observer claims 6000.
+            self.write_json(path, observations)
+            self.rehash_observations(root)
+
+            output = root / "report.json"
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "tools.benchmark.runner", "run",
+                    "--manifest", str(root / "experiment.json"), "--output", str(output),
+                ],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(output.read_text())
+            rows = {row["run_id"]: row for row in report["runs"]}
+            expected = {
+                early: ("missing_telemetry", "recovery_injection_beyond_reported_steps",
+                        "recovery_attempt_not_observed"),
+                short: ("missing_telemetry", "recovery_latency_beyond_trial_duration",
+                        "recovery_latency_exceeded"),
+                control: ("failed", "recovery_outcome_not_met", "recovery_outcome_not_met"),
+            }
+            for run_id, wanted in expected.items():
+                with self.subTest(run_id=run_id):
+                    row = rows[run_id]
+                    self.assertEqual((row["status"], row["reason_code"], row["predicate"]["reason"]),
+                                     wanted)
+            summary = next(
+                row for row in report["summary"]["condition_scenario"]
+                if row["condition_id"] == "baseline" and row["scenario_id"] == "recover"
+            )
+            self.assertEqual((summary["trials"], summary["scored_trials"], summary["completed"]),
+                             (4, 2, 1))
+
     def test_malformed_steps_are_rejected_even_on_a_timed_out_run(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
