@@ -656,6 +656,72 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual((summary["trials"], summary["scored_trials"], summary["completed"]),
                              (4, 2, 1))
 
+    def test_cli_unscored_when_any_linked_attempt_exceeds_trial_duration(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            path = root / "observations.json"
+            observations = json.loads(path.read_text())
+            failed_only = "recover-baseline-22"
+            late_after_success = "recover-coordination-22"
+            boundary = "recover-coordination-33"
+            unrelated = "recover-coordination-44"
+            for row in observations["runs"]:
+                run_id = row["run_id"]
+                if run_id == failed_only:
+                    row["metrics"]["runtime_resources"]["wall_time_ms"] = 2199
+                elif run_id in {late_after_success, boundary, unrelated}:
+                    row["metrics"]["runtime_resources"]["wall_time_ms"] = 3000
+                    attempts = row["final_state"]["observed_recovery_attempts"]
+                    attempts.append({
+                        **attempts[0],
+                        "event_id": "extra-failed-attempt",
+                        "outcome": "failed",
+                        "finished_at_ms": 4000 if run_id == boundary else 4001,
+                        "injection_event_id": (
+                            "unrelated-injection" if run_id == unrelated else "inject-1"
+                        ),
+                    })
+            self.write_json(path, observations)
+            self.rehash_observations(root)
+
+            output = root / "report.json"
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "tools.benchmark.runner", "run",
+                    "--manifest", str(root / "experiment.json"), "--output", str(output),
+                ],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(output.read_text())
+            rows = {row["run_id"]: row for row in report["runs"]}
+            for run_id, observed_duration in ((failed_only, 2200), (late_after_success, 3001)):
+                with self.subTest(run_id=run_id):
+                    row = rows[run_id]
+                    self.assertEqual(
+                        (row["status"], row["reason_code"]),
+                        ("missing_telemetry", "recovery_latency_beyond_trial_duration"),
+                    )
+                    self.assertEqual(
+                        row["predicate"]["evidence"]["latest_linked_attempt_elapsed_ms"],
+                        observed_duration,
+                    )
+            # Do not compare absolute timestamps or unrelated attempts; and
+            # do not change which successful attempt the predicate selects.
+            for run_id in (boundary, unrelated):
+                self.assertEqual(rows[run_id]["status"], "completed")
+                self.assertEqual(
+                    rows[run_id]["predicate"]["evidence"]["recovery_latency_ms"], 2200
+                )
+            source_summary = next(
+                row for row in report["summary"]["condition_scenario"]
+                if row["condition_id"] == "coordination" and row["scenario_id"] == "recover"
+            )
+            self.assertEqual(
+                source_summary["unscored_completion_sensitivity"], {"lower": 0.75, "upper": 1.0}
+            )
+
     def test_malformed_steps_are_rejected_even_on_a_timed_out_run(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

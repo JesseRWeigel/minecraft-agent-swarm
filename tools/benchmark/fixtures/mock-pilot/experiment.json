@@ -25,11 +25,11 @@
         },
         {
           "path": "tools/benchmark/predicates.py",
-          "sha256": "28d0a4c7b5e702d915a1f4830cc80c0615c9ef5ab0c238dab3d3a4c586052355"
+          "sha256": "5626cf885fa54f2d52483ff944334e96306f2a9f4a42dccc0f5f644b6804386c"
         },
         {
           "path": "tools/benchmark/runner.py",
-          "sha256": "c8df8e57baa9ce2b9cad2109c49af28a63eab8e9932c47193bf844d5fbe7319c"
+          "sha256": "f58e08f40046af480c39a67590e9bcb0683f24cd0a255f6087f197516db4a585"
         }
       ],
       "kind": "content_sha256"

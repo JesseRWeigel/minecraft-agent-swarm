@@ -489,6 +489,9 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
             },
         )
 
+    # Every linked finish must fit inside the trial, even if it failed or
+    # occurred after the successful attempt used for recovery scoring.
+    latest_elapsed = max(finished - injection_time for _, _, finished in linked_attempts)
     recovered = [entry for entry in linked_attempts if entry[0]["outcome"] == "recovered"]
     if not recovered:
         return PredicateResult(
@@ -499,6 +502,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
                 "injection_event_id": injection["event_id"],
                 "injection_step": injection_step,
                 "observed_outcomes": sorted({entry[0]["outcome"] for entry in linked_attempts}),
+                "latest_linked_attempt_elapsed_ms": latest_elapsed,
             },
         )
     # Keep equal-resolution timestamps from making evidence depend on input order.
@@ -518,6 +522,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         "recovery_event_id": attempt["event_id"],
         "recovery_outcome": attempt["outcome"],
         "recovery_latency_ms": latency,
+        "latest_linked_attempt_elapsed_ms": latest_elapsed,
         "attempt_duration_ms": attempt_duration,
         "max_recovery_latency_ms": max_latency,
     }

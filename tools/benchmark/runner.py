@@ -237,8 +237,8 @@ def _classify(
         wall_time = metrics["runtime_resources"]["wall_time_ms"]
         assert wall_time is not None  # verified above
         # Compare durations, not wall-clock timestamps with different origins.
-        latency = predicate.evidence.get("recovery_latency_ms")
-        if latency is not None and latency > wall_time:
+        latest_finish = predicate.evidence.get("latest_linked_attempt_elapsed_ms")
+        if latest_finish is not None and latest_finish > wall_time:
             return "missing_telemetry", "recovery_latency_beyond_trial_duration", predicate, metrics
     if predicate.reason in {"goal_already_met", "craft_output_present_at_reset"}:
         return "invalid_initial", predicate.reason, predicate, metrics
