@@ -482,7 +482,11 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         return PredicateResult(
             False,
             "recovery_attempt_not_observed",
-            {"actor": actor, "injection_event_id": injection["event_id"]},
+            {
+                "actor": actor,
+                "injection_event_id": injection["event_id"],
+                "injection_step": injection_step,
+            },
         )
 
     recovered = [entry for entry in linked_attempts if entry[0]["outcome"] == "recovered"]
@@ -493,6 +497,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
             {
                 "actor": actor,
                 "injection_event_id": injection["event_id"],
+                "injection_step": injection_step,
                 "observed_outcomes": sorted({entry[0]["outcome"] for entry in linked_attempts}),
             },
         )
