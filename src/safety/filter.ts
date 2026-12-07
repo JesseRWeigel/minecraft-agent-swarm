@@ -84,16 +84,23 @@ export interface FilterResult {
  * Returns cleaned text with violations removed.
  */
 export function filterContent(text: string): FilterResult {
+  let cleaned = text;
+  let blocked = false;
+
   for (const pattern of BLOCKED_PATTERNS) {
-    if (pattern.test(text)) {
-      // Replace the matched content with asterisks
-      const cleaned = text.replace(pattern, "[***]");
-      return {
-        safe: false,
-        cleaned,
-        reason: `Blocked pattern detected`,
-      };
+    if (pattern.test(cleaned)) {
+      blocked = true;
+      const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+      cleaned = cleaned.replace(new RegExp(pattern.source, flags), "[***]");
     }
+  }
+
+  if (blocked) {
+    return {
+      safe: false,
+      cleaned,
+      reason: `Blocked pattern detected`,
+    };
   }
 
   return { safe: true, cleaned: text };

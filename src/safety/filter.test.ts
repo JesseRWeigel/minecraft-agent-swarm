@@ -50,6 +50,20 @@ test("filterContent: blocks SSN patterns", () => {
   assert.equal(result.safe, false);
 });
 
+test("filterContent: redacts repeated occurrences of the same blocked pattern", () => {
+  const result = filterContent("call 555-123-4567 or 555-987-6543");
+  assert.equal(result.safe, false);
+  assert.equal(result.cleaned, "call [***] or [***]");
+  assert.equal(result.reason, "Blocked pattern detected");
+});
+
+test("filterContent: redacts multiple distinct blocked patterns in one message", () => {
+  const result = filterContent("call 555-123-4567 and ssn 123-45-6789 with ddos");
+  assert.equal(result.safe, false);
+  assert.equal(result.cleaned, "call [***] and ssn [***] with [***]");
+  assert.equal(result.reason, "Blocked pattern detected");
+});
+
 test("filterContent: handles empty string", () => {
   const result = filterContent("");
   assert.equal(result.safe, true);
