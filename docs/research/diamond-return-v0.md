@@ -119,3 +119,27 @@ legal action equivalence, or any real-world outcome.
 ```bash
 python3 -m unittest tools.benchmark.test_diamond_navigation
 ```
+
+## Offline baseline recipe component
+
+`decide_recipe` proposes one action at a time from actor-local inventory,
+currently reachable resources, usable station state, placement availability and
+confirmed milestone receipts. It plans a fixed oak/coal route to the stone
+pickaxe, three attributable iron furnace outputs and the iron pickaxe. A
+missing resource, safe placement or inaccessible furnace is a disposition for
+the caller, not permission to query more of the world. Existing inventory
+does not replace required craft or furnace receipts.
+
+The future adapter must provide a single tracked furnace, idle only when it is
+empty and available and ready only when the requested batch has finished.
+Start smelting uses the requested raw iron and one coal; the adapter must
+handle actual furnace interactions, time and action budgets, depletion, tool
+durability, partial or failed interactions and the next observation. A missing
+previously witnessed tool is reported explicitly. This deliberately does not
+support other woods or fuels, select block positions, run a world, or award
+benchmark credit. A synthetic inventory fixture exercises the full recipe
+sequence from empty inventory through readiness to mine.
+
+```bash
+python3 -m unittest tools.benchmark.test_diamond_recipe
+```
