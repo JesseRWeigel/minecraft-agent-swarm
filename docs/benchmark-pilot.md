@@ -130,3 +130,7 @@ No live adapter is implemented here. Before one can produce benchmark evidence, 
 10. Prespecify exclusions, seed count, paired comparison method, and negative controls before inspecting condition outcomes.
 
 Historical replay input can exercise evaluation on an immutable observation export, but the offline runner still sets claims_live_minecraft_outcomes to false. Promoting replay or live results to evidence requires a separate provenance and study-protocol review.
+
+For a proposed longer-horizon task, see the [Diamond Return v0
+protocol](research/diamond-return-v0.md). Its separate synthetic witness
+checker is not registered in this evaluator and has no live collector.
