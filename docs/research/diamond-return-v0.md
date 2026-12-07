@@ -52,8 +52,9 @@ can get overnight. This version tests solo control, not coordination.
   visible logs/stone, deterministic search frontier with a fixed tie-break,
   furnace at the first safe station, bounded descent and local ore search,
   then breadcrumb backtracking. It never reads seed values, hidden maps, or
-  scripted reference routes. The prototype does not implement either policy:
-  the baseline and reference must be runnable and pinned before registration.
+  scripted reference routes. The offline navigation component below is one
+  piece of the proposed baseline; a full baseline and the separate feasibility
+  reference must be runnable and pinned before registration.
 * Score one attempt per frozen seed per condition, no discretionary retries.
   Use the planned denominator and show completions, scored failures/timeouts,
   unscored counts, and the worst-case upper rate with all unscored counted as
@@ -93,3 +94,28 @@ Run synthetic checks (no world, model, dependencies, or network):
 ~~~bash
 python3 -m unittest tools.benchmark.test_diamond_return
 ~~~
+
+## Offline baseline navigation component
+
+`Navigator` consumes one actor-local position, the adjacent legal moves, and a
+diamond count each turn. It rejects nonlocal moves and keeps only positions
+observed during the current trial. It explores unvisited moves lowest Y first
+(then X, then Z), within a descent limit measured from the first observation.
+It backtracks through confirmed breadcrumbs and starts returning as soon as
+the local inventory contains a diamond. Attempted moves use the move budget
+even when they fail; a failed outward edge is not retried and does not add a
+breadcrumb. Exploration reserves moves for the known path back. A newly
+blocked return edge or unexpected displacement stops the component rather
+than guessing a route. `returned` means exact return to the initial position
+with a diamond observed at that position, not independent benchmark credit.
+
+A later adapter must start this component at the return origin, supply a
+trusted one-hop safety description and the next observation after executing
+each proposed move, and account for all gameplay actions, not just movement.
+These synthetic tests exercise exploration and return, not recipe control,
+ore search/mining, dynamic routes, safe-move generation, server reset,
+legal action equivalence, or any real-world outcome.
+
+```bash
+python3 -m unittest tools.benchmark.test_diamond_navigation
+```
