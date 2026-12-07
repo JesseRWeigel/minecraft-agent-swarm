@@ -143,3 +143,22 @@ sequence from empty inventory through readiness to mine.
 ```bash
 python3 -m unittest tools.benchmark.test_diamond_recipe
 ```
+
+## End-to-end synthetic baseline
+
+`run_simulation` feeds fresh, actor-local snapshots to the offline recipe and
+navigation policies, counts attempted actions, and checks an ordered witness.
+Progress requires accepted actions and observed inventory changes, with one
+linked ore/drop receipt for the diamond. The resulting witness and controller
+stop reason are separate: the verifier uses its published arrival radius while
+the navigator tries to return all the way to spawn.
+
+The test corridor starts with empty inventory and exercises the toolchain,
+linked ore pickup, and return in 45 attempts. Removing the ore or mismatching
+the pickup receipt makes the trial fail. The fixture simplifies geometry,
+station timing and game rules and is not a live adapter, performance result,
+or proof of equivalent behavior in a Minecraft world.
+
+```bash
+python3 -m unittest tools.benchmark.test_diamond_baseline
+```
