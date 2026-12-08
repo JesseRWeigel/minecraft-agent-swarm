@@ -52,7 +52,7 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
         sample = runtime.observe()
         return {**sample, "inventory": dict(sample["inventory"])}
 
-    initial = sample = observe()
+    initial = sample = terminal = observe()
     events = []
     steps = iron = 0
     stone_made = iron_made = False
@@ -104,7 +104,10 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
             break
         steps += 1
         effect = runtime.advance(action)
-        after = observe()
+        # The action receipt controls milestone credit, not which observation
+        # represents the terminal state. A rejected action may still advance
+        # the environment (for example, displacement or inventory loss).
+        after = terminal = observe()
         if not isinstance(effect, Effect) or type(effect.accepted) is not bool:
             reason = "invalid_action_receipt"
             break
@@ -143,7 +146,7 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
             emit("pickup_diamond", ore_seq=ore_seq)
         sample = after
 
-    witness = verify(initial, sample, events, complete=True,
+    witness = verify(initial, terminal, events, complete=True,
                      spawn_xyz=spawn_xyz, actor=actor, steps=steps)
     # The verifier's arrival radius is a scoring rule, not a controller
     # disposition; distinguish the planned return from other stops explicitly.
