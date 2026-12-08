@@ -151,6 +151,33 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual((trial.reason, trial.steps, trial.events), ("action_rejected", 1, ()))
         self.assertEqual(len(sim.actions), 1)
 
+    def test_rejected_return_action_uses_latest_terminal_observation(self):
+        class InterruptedReturn(Corridor):
+            def __init__(self, displaced):
+                super().__init__()
+                self.displaced = displaced
+
+            def advance(self, action):
+                if (action == Action("move", target=self.positions[1])
+                        and self.index == 2 and self.inventory.get("diamond")):
+                    self.actions.append(action)
+                    # A rejected action does not freeze the environment.
+                    if self.displaced:
+                        self.index = 5
+                    else:
+                        del self.inventory["diamond"]
+                    return Effect(False)
+                return super().advance(action)
+
+        for displaced in (False, True):
+            with self.subTest(displaced=displaced):
+                sim = InterruptedReturn(displaced)
+                trial = run(sim)
+                self.assertEqual(trial.reason, "action_rejected")
+                self.assertEqual(trial.steps, len(sim.actions))
+                self.assertEqual(trial.witness.status, "failed")
+                self.assertEqual(trial.witness.milestones, MILESTONES[:5])
+
     def test_acceptance_without_inventory_gain_cannot_credit_craft(self):
         trial = run(Corridor(fake_craft=True))
         self.assertEqual((trial.reason, trial.events), ("unwitnessed_craft", ()))
