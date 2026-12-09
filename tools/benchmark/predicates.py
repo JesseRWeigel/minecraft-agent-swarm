@@ -220,6 +220,13 @@ def _reset_event_ids(initial: dict[str, Any], field: str) -> set[str]:
     return ids
 
 
+def _observer_stream(state: dict[str, Any], field: str) -> list[Any] | None:
+    stream = state.get(field)
+    if stream is not None and not isinstance(stream, list):
+        raise PredicateError(f"{field} must be an array")
+    return stream
+
+
 def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResult:
     goal = _goal(scenario)
     actor = _name(goal, "actor")
@@ -242,11 +249,9 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
         return PredicateResult(False, "missing_observation", evidence)
     if before != 0:
         return PredicateResult(False, "craft_output_present_at_reset", evidence)
-    crafts = final.get("observed_crafts")
+    crafts = _observer_stream(final, "observed_crafts")
     if crafts is None:
         return PredicateResult(False, "missing_observation", evidence)
-    if not isinstance(crafts, list):
-        raise PredicateError("observed_crafts must be an array")
     reset_ids = _reset_event_ids(initial, "observed_crafts")
     seen: set[str] = set()
     matching: list[str] = []
@@ -286,8 +291,8 @@ def _observed_transfer_count(
 ) -> int | None:
     if not isinstance(final, dict):
         return None
-    transfers = final.get("observed_transfers")
-    if not isinstance(transfers, list):
+    transfers = _observer_stream(final, "observed_transfers")
+    if transfers is None:
         return None
     reset_ids = _reset_event_ids(initial, "observed_transfers")
     total = 0
@@ -406,9 +411,9 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
     if initial_state is None or final_state is None or not isinstance(final, dict):
         return PredicateResult(False, "missing_observation", {"actor": actor})
 
-    injections = final.get("observed_injections")
-    attempts = final.get("observed_recovery_attempts")
-    if not isinstance(injections, list) or not isinstance(attempts, list):
+    injections = _observer_stream(final, "observed_injections")
+    attempts = _observer_stream(final, "observed_recovery_attempts")
+    if injections is None or attempts is None:
         return PredicateResult(False, "missing_observation", {"actor": actor})
 
     reset_injections = _reset_event_ids(initial, "observed_injections")
