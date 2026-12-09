@@ -893,6 +893,41 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_cli_rejects_malformed_observer_streams_without_writing_a_report(self):
+        cases = (
+            ("handoff-baseline-44", "observed_transfers", {}, None),
+            ("recover-baseline-11", "observed_injections", 12, None),
+            ("recover-baseline-11", "observed_recovery_attempts", "[]", "observed_injections"),
+        )
+        for run_id, field, value, remove in cases:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                index, row = next(
+                    (i, run) for i, run in enumerate(observations["runs"])
+                    if run["run_id"] == run_id
+                )
+                row["final_state"][field] = value
+                if remove is not None:
+                    del row["final_state"][remove]
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                output = root / "report.json"
+                result = subprocess.run(
+                    [
+                        sys.executable, "-m", "tools.benchmark.runner", "run",
+                        "--manifest", str(root / "experiment.json"),
+                        "--output", str(output),
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"runs[{index}] ({run_id!r})", result.stderr)
+                self.assertIn(f"{field} must be an array", result.stderr)
+                self.assertFalse(output.exists())
+
     def test_cli_counts_only_post_reset_craft_and_handoff_events(self):
         cases = (
             ("iron-pickaxe-baseline-11", "observed_crafts", "craft_evidence_missing"),
