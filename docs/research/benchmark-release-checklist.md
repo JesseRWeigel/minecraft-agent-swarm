@@ -102,6 +102,25 @@ boundary still need to be qualified before use in live Minecraft. The observer
 label by itself does not authenticate a source. No crafting, diamond acquisition
 or model performance in Minecraft was measured.
 
+### Reviewing recovery retries offline
+
+Run the frozen synthetic replay without starting a game or loading a model:
+
+```sh
+python3 -m tools.benchmark.runner run \
+  --manifest tools/benchmark/fixtures/mock-pilot/experiment.json \
+  --output /tmp/swarm-review.json
+```
+
+In a recovery trial, `runs[].predicate.evidence.recovery_attempt_review`
+counts fresh observed attempts linked to the matched injection and actor.
+`repeated_not_recovered` flags two or more attempts whose outcome was not
+`recovered`, even if a later attempt succeeded. A matching injection with
+no attempts reports zero; missing observation or an unmatched injection does
+not report a count. Check the run status first for contradictory or incomplete
+telemetry. This flag is an investigation cue, not proof of a loop, and it
+does not change benchmark success, timing thresholds, or comparisons.
+
 ## 3. Prespecify the model comparison
 
 - [ ] Freeze local-only, frontier-assisted, and retained-improvement-without-

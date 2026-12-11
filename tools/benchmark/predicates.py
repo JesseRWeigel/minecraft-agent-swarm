@@ -483,6 +483,15 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
             },
         )
     injection, injection_time = match
+    recovered = [entry for entry in linked_attempts if entry[0]["outcome"] == "recovered"]
+    not_recovered_count = len(linked_attempts) - len(recovered)
+    # A human review clue, not a failure or an assertion that these events
+    # share a root cause. Only fresh attempts of this actor/injection count.
+    attempt_review = {
+        "linked_attempt_count": len(linked_attempts),
+        "linked_not_recovered_count": not_recovered_count,
+        "repeated_not_recovered": not_recovered_count >= 2,
+    }
     if not linked_attempts:
         return PredicateResult(
             False,
@@ -491,13 +500,13 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
                 "actor": actor,
                 "injection_event_id": injection["event_id"],
                 "injection_step": injection_step,
+                "recovery_attempt_review": attempt_review,
             },
         )
 
     # Every linked finish must fit inside the trial, even if it failed or
     # occurred after the successful attempt used for recovery scoring.
     latest_elapsed = max(finished - injection_time for _, _, finished in linked_attempts)
-    recovered = [entry for entry in linked_attempts if entry[0]["outcome"] == "recovered"]
     if not recovered:
         return PredicateResult(
             False,
@@ -507,6 +516,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
                 "injection_event_id": injection["event_id"],
                 "injection_step": injection_step,
                 "observed_outcomes": sorted({entry[0]["outcome"] for entry in linked_attempts}),
+                "recovery_attempt_review": attempt_review,
                 "latest_linked_attempt_elapsed_ms": latest_elapsed,
             },
         )
@@ -529,6 +539,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         "recovery_latency_ms": latency,
         "latest_linked_attempt_elapsed_ms": latest_elapsed,
         "attempt_duration_ms": attempt_duration,
+        "recovery_attempt_review": attempt_review,
         "max_recovery_latency_ms": max_latency,
     }
     if final_state != expected_final_state:
