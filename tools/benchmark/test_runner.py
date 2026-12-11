@@ -333,6 +333,63 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(evidence["recovery_outcome"], "recovered")
         self.assertLessEqual(evidence["recovery_latency_ms"], 5000)
 
+    def test_cli_recovery_repetition_is_review_evidence_not_a_score(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            path = root / "observations.json"
+            observations = json.loads(path.read_text())
+            target = next(row for row in observations["runs"]
+                          if row["run_id"] == "recover-coordination-11")
+            attempts = target["final_state"]["observed_recovery_attempts"]
+            recovered = next(attempt for attempt in attempts if attempt["outcome"] == "recovered")
+            started = recovered["started_at_ms"]
+            failed = dict(recovered, event_id="review-failed-1", outcome="blocked",
+                          started_at_ms=started, finished_at_ms=started)
+            attempts.extend([
+                failed,
+                dict(failed, event_id="review-other-actor", actor="another-bot"),
+                dict(failed, event_id="review-failed-2"),
+                dict(failed, event_id="review-other-injection", injection_event_id="unrelated"),
+                dict(failed, event_id="review-stale"),
+            ])
+            target["initial_state"]["observed_recovery_attempts"] = [
+                dict(failed, event_id="review-stale")
+            ]
+            self.write_json(path, observations)
+            self.rehash_observations(root)
+
+            output = root / "report.json"
+            result = subprocess.run(
+                [
+                    sys.executable, "-m", "tools.benchmark.runner", "run",
+                    "--manifest", str(root / "experiment.json"), "--output", str(output),
+                ],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = {row["run_id"]: row for row in json.loads(output.read_text())["runs"]}
+            row = rows[target["run_id"]]
+            self.assertEqual((row["status"], row["reason_code"]),
+                             ("completed", "observed_recovery_after_injection"))
+            self.assertEqual(row["predicate"]["evidence"]["recovery_attempt_review"], {
+                "linked_attempt_count": 3,
+                "linked_not_recovered_count": 2,
+                "repeated_not_recovered": True,
+            })
+            evidence = rows["recover-baseline-11"]["predicate"]["evidence"]
+            self.assertEqual(evidence["recovery_attempt_review"], {
+                "linked_attempt_count": 0,
+                "linked_not_recovered_count": 0,
+                "repeated_not_recovered": False,
+            })
+            evidence = rows["recover-baseline-22"]["predicate"]["evidence"]
+            self.assertEqual(evidence["recovery_attempt_review"], {
+                "linked_attempt_count": 1,
+                "linked_not_recovered_count": 1,
+                "repeated_not_recovered": False,
+            })
+
     def test_recovery_failed_outcome_and_excess_latency_remain_failures(self):
         report = run_benchmark(FIXTURE)
         by_id = {item["run_id"]: item for item in report["runs"]}
