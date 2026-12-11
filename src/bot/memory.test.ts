@@ -529,3 +529,50 @@ test("memory: a correction is recalled after restart and does not revive the pre
     cleanup();
   }
 });
+
+test("memory: crashed dynamic skills cannot hide behind precondition keywords in broken and context views", () => {
+  const { store, cleanup } = tmpStore();
+  try {
+    for (let i = 0; i < 3; i++) {
+      store.recordSkillAttempt("craftChest", false, 5, "craftChest failed: Cannot find crafting_table nearby");
+      store.recordSkillAttempt("lightCave", false, 5, "lightCave failed: No torches in inventory");
+    }
+
+    const broken = store.getBrokenSkills();
+    assert.ok(broken.has("craftChest"));
+    assert.ok(broken.has("skill:craftChest"));
+    assert.ok(broken.has("lightCave"));
+
+    const ctx = store.getMemoryContext();
+    assert.match(ctx, /BROKEN SKILLS[^.]*craftChest/);
+    assert.doesNotMatch(ctx, /SKILLS WAITING FOR RESOURCES[^.]*craftChest/);
+
+    const sessionBlocks = store.getSessionPreconditionBlocks();
+    assert.equal(sessionBlocks.has("lightCave"), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("memory: resumable hand-backs do not mark a dynamic skill broken in context or broken views", () => {
+  const { store, cleanup } = tmpStore();
+  try {
+    for (let i = 0; i < 3; i++) {
+      store.recordSkillAttempt(
+        "walkToLava",
+        false,
+        5,
+        'Walking to lava at 350,-4,-308 — still 19 blocks away. invoke_skill {"skill":"walkToLava"} again to continue from here.',
+      );
+    }
+
+    const broken = store.getBrokenSkills();
+    assert.equal(broken.has("walkToLava"), false);
+
+    const ctx = store.getMemoryContext();
+    assert.doesNotMatch(ctx, /BROKEN SKILLS[^.]*walkToLava/);
+    assert.match(ctx, /SKILLS WAITING FOR RESOURCES[^.]*walkToLava/);
+  } finally {
+    cleanup();
+  }
+});
