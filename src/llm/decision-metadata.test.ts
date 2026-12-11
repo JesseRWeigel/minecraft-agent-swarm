@@ -75,3 +75,33 @@ test("critic parse fallbacks retain the response request and are not provider ve
   }
   setChatClientForTests(null);
 });
+
+test("unclosed <think> reasoning containing JSON never becomes a provider decision or critic verdict", async () => {
+  const truncatedReasoning =
+    '<think>If I choose {"action":"attack","params":{"target":"creeper"}} at 4 HP I will die, so instead';
+  const parsed = parseProviderDecision(truncatedReasoning, "Atlas", metadata);
+  assert.equal(parsed.action, "idle");
+  assert.equal(parsed.metadata?.origin, "local_fallback");
+  assert.equal(parsed.metadata?.requestId, "request-metadata");
+
+  setChatClientForTests(async () => response(truncatedReasoning));
+  const reactive = await queryReactive("Atlas", "danger");
+  assert.equal(reactive.action, "idle");
+  assert.equal(reactive.metadata?.origin, "local_fallback");
+
+  setChatClientForTests(async () =>
+    response('<think>Checking whether {"success":true,"goalComplete":true} holds before verifying inventory'),
+  );
+  const verdict = await queryCritic("Atlas", "action result");
+  assert.equal(verdict.success, false);
+  assert.equal(verdict.metadata?.origin, "local_fallback");
+
+  const leakedInField = parseProviderDecision(
+    '{"thought":"<think>leaked inside thought","action":"flee","params":{}}',
+    "Atlas",
+    metadata,
+  );
+  assert.equal(leakedInField.action, "flee");
+  assert.equal(leakedInField.metadata?.origin, "provider");
+  setChatClientForTests(null);
+});

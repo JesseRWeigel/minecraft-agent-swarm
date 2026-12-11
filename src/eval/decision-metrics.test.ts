@@ -458,3 +458,18 @@ test("tally reports raw counts per scenario", () => {
   });
   assert.equal(t.b.empty, 1);
 });
+
+test("unclosed <think> block containing counterfactual JSON is classified empty, not parsed as final answer", () => {
+  const unclosed = '<think>Maybe {"action":"mine_block","params":{"blockType":"stone"}}? Let me check tools first';
+  assert.deepEqual(parseFinalAnswer(unclosed), { status: "empty", decision: null, error: null });
+  const c = classifyChatResponse(chatBody({ done_reason: "length", eval_count: 1024 }, { content: unclosed }), 1024);
+  assert.equal(c.answer.status, "empty");
+  assert.deepEqual(scoreResponse(c, acceptMine), { scenario_accepts: null, counted_success: false });
+
+  const closedThenUnclosed = `<think>step 1</think>\n${unclosed}`;
+  assert.equal(parseFinalAnswer(closedThenUnclosed).status, "empty");
+
+  const tagInsideString = '{"thought":"<think>unclosed inside field","action":"mine_block","params":{}}';
+  assert.equal(parseFinalAnswer(tagInsideString).status, "valid");
+  assert.equal(parseFinalAnswer(tagInsideString).decision?.action, "mine_block");
+});
