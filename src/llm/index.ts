@@ -68,9 +68,49 @@ export interface LLMMessage {
  * a trailing partial field is discarded and missing closing braces are added;
  * unrecoverable text returns `null` instead of reaching `JSON.parse`.
  */
+/**
+ * Removes `<think>...</think>` blocks — including unclosed trailing `<think>`
+ * blocks truncated at the token budget — without stripping `<think>` substrings
+ * inside JSON string literals.
+ */
+function stripThinkBlocks(raw: string): string {
+  let out = "";
+  let braceDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (braceDepth > 0 && ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (raw.startsWith("<think>", i)) {
+      const close = raw.indexOf("</think>", i + 7);
+      if (close === -1) break;
+      i = close + 8;
+      continue;
+    }
+    if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function extractJSON(raw: string): string | null {
-  let content = raw.trim();
-  content = content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+  let content = stripThinkBlocks(raw).trim();
   content = content.replace(/^```json?\s*/i, "").replace(/\s*```$/i, "");
 
   const startIdx = content.indexOf("{");
