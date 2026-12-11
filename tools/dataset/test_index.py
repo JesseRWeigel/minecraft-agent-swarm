@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import tracemalloc
 import unittest
@@ -112,6 +114,47 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(a,b)
         self.assertEqual(len(a),2)
         self.assertTrue(all(x['quality']=='observed' and x['split']=='development_candidate' for x in a))
+
+    def sample_command(self, output):
+        return [sys.executable, str(Path(__file__).with_name('index.py')),
+                'sample', '--index', str(self.output), '--output', str(output),
+                '--seed', 'fixed']
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'uses Linux file size limits')
+    def test_sample_cli_interrupted_write_leaves_no_queue_and_can_retry(self):
+        self.sample_db([self.sample_row(1)])
+        queue = self.root / 'queue.json'
+        before = set(self.root.iterdir())
+        command = self.sample_command(queue)
+        limiter = (
+            'import os,resource,signal,sys; '
+            'signal.signal(signal.SIGXFSZ,signal.SIG_IGN); '
+            'resource.setrlimit(resource.RLIMIT_FSIZE,(128,128)); '
+            'os.execv(sys.executable,sys.argv[1:])'
+        )
+        failed = subprocess.run([sys.executable, '-c', limiter, *command],
+                                capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('File too large', failed.stderr)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+        completed = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(completed.stdout)['candidates'], 1)
+        self.assertEqual(json.loads(queue.read_text()), {
+            'schema_version': 1, 'seed': 'fixed',
+            'candidates': sample_candidates(self.output, 300, 'fixed'),
+        })
+
+    def test_sample_cli_preserves_existing_queue(self):
+        self.sample_db([self.sample_row(1)])
+        queue = self.root / 'queue.json'
+        queue.write_bytes(b'keep the previous queue')
+        before = set(self.root.iterdir())
+        failed = subprocess.run(self.sample_command(queue), capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, '')
+        self.assertEqual(queue.read_bytes(), b'keep the previous queue')
+        self.assertEqual(set(self.root.iterdir()), before)
 
     def test_sampler_collapses_exact_input_action_outcome_repeats(self):
         data=json.dumps(row()).encode()+b'\n'

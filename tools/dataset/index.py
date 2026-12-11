@@ -246,6 +246,21 @@ def sample_candidates(index_path, limit=300, seed='dataset-v1'):
     return selected
 
 
+
+def write_candidate_queue(path, seed, candidates):
+    """Publish a complete queue without clobbering a previous export."""
+    if os.path.lexists(path):
+        raise FileExistsError(f'output already exists: {path}')
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            json.dump({'schema_version': 1, 'seed': seed, 'candidates': candidates}, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     commands=parser.add_subparsers(dest='command',required=True)
@@ -255,7 +270,7 @@ def main():
     if args.command=='build': print(json.dumps(build_index(args.manifest,args.output),indent=2))
     else:
         selected=sample_candidates(args.index,args.limit,args.seed)
-        with args.output.open('x') as handle: json.dump({'schema_version':1,'seed':args.seed,'candidates':selected},handle,indent=2)
+        write_candidate_queue(args.output, args.seed, selected)
         print(json.dumps({'candidates':len(selected),'quality':'observed','split':'development_candidate'}))
 
 
