@@ -3,6 +3,7 @@
 
 import express from "express";
 import { createServer } from "http";
+import { createRequire } from "node:module";
 import path from "path";
 import { fileURLToPath } from "url";
 import type { BotRoleConfig } from "../bot/role.js";
@@ -11,10 +12,20 @@ import { getStashSummary } from "../skills/stash-ledger.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const DASHBOARD_PORT = 3010;
+const require = createRequire(import.meta.url);
+const socketClientRoot = path.join(path.dirname(require.resolve("socket.io/package.json")), "client-dist");
 
 export function startDashboard(roster: BotRoleConfig[]) {
   const app = express();
   const http = createServer(app);
+
+  // Keep Mission Control on the same installed Socket.IO bundle as the overlays.
+  // Expose only these two files, not the dependency directory.
+  for (const asset of ["socket.io.min.js", "socket.io.min.js.map"]) {
+    app.get(`/assets/${asset}`, (_req, res) => {
+      res.sendFile(asset, { root: socketClientRoot });
+    });
+  }
 
   // Serve dashboard static files
   app.use(express.static(path.join(__dirname, "../../dashboard")));
