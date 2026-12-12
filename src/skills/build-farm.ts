@@ -208,17 +208,31 @@ export const buildFarmSkill: Skill = {
         const nearStash = Math.hypot(bot.entity.position.x - STASH_POS.x, bot.entity.position.z - STASH_POS.z) < 60;
         if (nearStash) {
           for (const want of ["stone_hoe", "wooden_hoe", "iron_hoe"]) {
-            await Promise.race([
-              withdrawStash(bot, STASH_POS, want, 1),
-              new Promise<void>((r) => setTimeout(r, 45_000)),
-            ]).catch(() => {});
+            let hoeTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                withdrawStash(bot, STASH_POS, want, 1),
+                new Promise<void>((r) => {
+                  hoeTimer = setTimeout(r, 45_000);
+                }),
+              ]).catch(() => {});
+            } finally {
+              if (hoeTimer) clearTimeout(hoeTimer);
+            }
             if (bot.inventory.items().some((i) => i.name.endsWith("_hoe"))) break;
           }
           if (!bot.inventory.items().some((i) => i.name.endsWith("_hoe"))) {
-            await Promise.race([
-              withdrawStash(bot, STASH_POS, "oak_planks", 8),
-              new Promise<void>((r) => setTimeout(r, 45_000)),
-            ]).catch(() => {});
+            let plankTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                withdrawStash(bot, STASH_POS, "oak_planks", 8),
+                new Promise<void>((r) => {
+                  plankTimer = setTimeout(r, 45_000);
+                }),
+              ]).catch(() => {});
+            } finally {
+              if (plankTimer) clearTimeout(plankTimer);
+            }
             await craftHoe(bot, signal);
           }
           hoe = bot.inventory.items().find((i) => i.name.endsWith("_hoe"));
@@ -820,27 +834,39 @@ async function gotoT(bot: Bot, goal: InstanceType<typeof goals.Goal>, ms = 15000
 
 /** bot.dig with a hard timeout (see gotoT). */
 async function digT(bot: Bot, block: import("prismarine-block").Block): Promise<void> {
-  await Promise.race([
-    bot.dig(block),
-    new Promise<void>((_, rej) =>
-      setTimeout(() => {
-        try {
-          bot.stopDigging();
-        } catch {
-          /* wasn't digging */
-        }
-        rej(new Error("dig timeout"));
-      }, 12000),
-    ),
-  ]);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      bot.dig(block),
+      new Promise<void>((_, rej) => {
+        timer = setTimeout(() => {
+          try {
+            bot.stopDigging();
+          } catch {
+            /* wasn't digging */
+          }
+          rej(new Error("dig timeout"));
+        }, 12000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** bot.craft with a hard timeout (see gotoT) — table interaction can stall. */
 async function craftT(bot: Bot, recipe: Parameters<Bot["craft"]>[0], count: number, table?: any): Promise<void> {
-  await Promise.race([
-    bot.craft(recipe, count, table),
-    new Promise<void>((_, rej) => setTimeout(() => rej(new Error("craft timeout")), 20000)),
-  ]);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      bot.craft(recipe, count, table),
+      new Promise<void>((_, rej) => {
+        timer = setTimeout(() => rej(new Error("craft timeout")), 20000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** Harvest all mature wheat within 20 blocks. Returns count harvested. */

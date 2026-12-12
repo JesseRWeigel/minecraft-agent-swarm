@@ -116,10 +116,17 @@ export const craftGearSkill: Skill = {
     if (stashPos && !signal.aborted && bot.inventory.emptySlotCount() < 3) {
       const { depositStash } = await import("./stash.js");
       const before = bot.inventory.emptySlotCount();
+      let depositTimer: ReturnType<typeof setTimeout> | undefined;
       const r = await Promise.race([
         depositStash(bot, stashPos, keepItems),
-        new Promise<string>((res) => setTimeout(() => res("timeout"), 120_000)),
-      ]).catch((e: Error) => e.message);
+        new Promise<string>((res) => {
+          depositTimer = setTimeout(() => res("timeout"), 120_000);
+        }),
+      ])
+        .catch((e: Error) => e.message)
+        .finally(() => {
+          if (depositTimer) clearTimeout(depositTimer);
+        });
       console.log(
         `[GearDebug] pack full (${before} free): deposit -> ${String(r).slice(0, 80)}; free now ${bot.inventory.emptySlotCount()}`,
       );
@@ -239,19 +246,24 @@ export const craftGearSkill: Skill = {
               new goals.GoalNear(logBlock.position.x, logBlock.position.y, logBlock.position.z, 2),
               20000,
             );
-            await Promise.race([
-              bot.dig(logBlock),
-              new Promise<void>((_, rej) =>
-                setTimeout(() => {
-                  try {
-                    bot.stopDigging();
-                  } catch {
-                    /* not digging */
-                  }
-                  rej(new Error("dig timeout"));
-                }, 12000),
-              ),
-            ]);
+            let digTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                bot.dig(logBlock),
+                new Promise<void>((_, rej) => {
+                  digTimer = setTimeout(() => {
+                    try {
+                      bot.stopDigging();
+                    } catch {
+                      /* not digging */
+                    }
+                    rej(new Error("dig timeout"));
+                  }, 12000);
+                }),
+              ]);
+            } finally {
+              if (digTimer) clearTimeout(digTimer);
+            }
             await collectNearbyDrops(bot, 8, 6000);
           } catch {
             /* try the next tree */
@@ -496,18 +508,21 @@ export const craftGearSkill: Skill = {
           const moves = baseMoves(bot);
           moves.canDig = false;
           bot.pathfinder.setMovements(moves);
+          let tableTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
               bot.pathfinder.goto(new goals.GoalNear(table.position.x, table.position.y, table.position.z, 2)),
-              new Promise<void>((_, rej) =>
-                setTimeout(() => {
+              new Promise<void>((_, rej) => {
+                tableTimer = setTimeout(() => {
                   bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
                   rej(new Error("goto timeout"));
-                }, 15000),
-              ),
+                }, 15000);
+              }),
             ]);
           } catch {
             /* try anyway */
+          } finally {
+            if (tableTimer) clearTimeout(tableTimer);
           }
         }
 

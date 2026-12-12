@@ -980,24 +980,29 @@ async function digSafe(bot: Bot, block: import("prismarine-block").Block): Promi
     /* unknown block state: keep the floor */
   }
   const budgetMs = Math.min(60_000, Math.max(12_000, estimateMs * 1.5 + 2_000));
-  await Promise.race([
-    bot.dig(block),
-    new Promise<void>((_, rej) =>
-      setTimeout(() => {
-        try {
-          bot.stopDigging();
-        } catch {
-          /* wasn't digging */
-        }
-        const e = bot.entity as unknown as { isInWater?: boolean; onGround?: boolean };
-        rej(
-          new Error(
-            `dig timeout (${block.name}, estimate ${(estimateMs / 1000).toFixed(1)}s, budget ${(budgetMs / 1000).toFixed(0)}s, inWater=${e.isInWater} onGround=${e.onGround})`,
-          ),
-        );
-      }, budgetMs),
-    ),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      bot.dig(block),
+      new Promise<void>((_, rej) => {
+        timer = setTimeout(() => {
+          try {
+            bot.stopDigging();
+          } catch {
+            /* wasn't digging */
+          }
+          const e = bot.entity as unknown as { isInWater?: boolean; onGround?: boolean } | undefined;
+          rej(
+            new Error(
+              `dig timeout (${block.name}, estimate ${(estimateMs / 1000).toFixed(1)}s, budget ${(budgetMs / 1000).toFixed(0)}s, inWater=${e?.isInWater} onGround=${e?.onGround})`,
+            ),
+          );
+        }, budgetMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function mineBlock(
@@ -2246,13 +2251,20 @@ function findAdjacentAir(bot: Bot): { ref: any; face: Vec3 } | null {
 
 /** Try placing a block with a fast 2s timeout. Returns true on success. */
 async function tryPlace(bot: Bot, refBlock: any, face: Vec3): Promise<boolean> {
-  return Promise.race([
-    bot
-      .placeBlock(refBlock, face)
-      .then(() => true)
-      .catch(() => false),
-    new Promise<boolean>((r) => setTimeout(() => r(false), 2000)),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      bot
+        .placeBlock(refBlock, face)
+        .then(() => true)
+        .catch(() => false),
+      new Promise<boolean>((r) => {
+        timer = setTimeout(() => r(false), 2000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** Nearest standable block within `radius` with nothing solid in the six blocks above it. */

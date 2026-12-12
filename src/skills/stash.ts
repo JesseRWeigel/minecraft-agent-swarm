@@ -182,26 +182,47 @@ async function openContainerTimed(bot: Bot, block: Parameters<Bot["openContainer
       /* already gone */
     }
   }
-  return (await Promise.race([
-    bot.openContainer(block),
-    new Promise((_, rej) =>
-      setTimeout(() => {
-        const p = block.position;
-        const dist = p ? bot.entity.position.distanceTo(p).toFixed(1) : "?";
-        let seen = "?";
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const openPromise = bot.openContainer(block);
+  openPromise.then(
+    (container) => {
+      if (timedOut) {
         try {
-          seen = String((bot as any).canSeeBlock?.(block) ?? "?");
+          container.close();
         } catch {
-          /* optional API */
+          /* already closed */
         }
-        rej(
-          new Error(
-            `openContainer timeout (dist=${dist} canSee=${seen} window=${bot.currentWindow?.type ?? "none"} onGround=${bot.entity.onGround})`,
-          ),
-        );
-      }, 10000),
-    ),
-  ])) as Awaited<ReturnType<Bot["openContainer"]>>;
+      }
+    },
+    () => {},
+  );
+  try {
+    return (await Promise.race([
+      openPromise,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          const p = block.position;
+          const pos = bot.entity?.position;
+          const dist = p && pos ? pos.distanceTo(p).toFixed(1) : "?";
+          let seen = "?";
+          try {
+            seen = String((bot as any).canSeeBlock?.(block) ?? "?");
+          } catch {
+            /* optional API */
+          }
+          rej(
+            new Error(
+              `openContainer timeout (dist=${dist} canSee=${seen} window=${bot.currentWindow?.type ?? "none"} onGround=${bot.entity?.onGround})`,
+            ),
+          );
+        }, 10000);
+      }),
+    ])) as Awaited<ReturnType<Bot["openContainer"]>>;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** Stash row categories and their item patterns. Order matches physical chest rows. */
@@ -1402,10 +1423,17 @@ export async function depositStash(
             if (!recipe) {
               expandBail = `${planks} planks, table found, but no chest recipe offered`;
             } else {
-              await Promise.race([
-                bot.craft(recipe, 1, table),
-                new Promise<void>((_, rej) => setTimeout(() => rej(new Error("craft timeout")), 15000)),
-              ]);
+              let craftTimer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                await Promise.race([
+                  bot.craft(recipe, 1, table),
+                  new Promise<void>((_, rej) => {
+                    craftTimer = setTimeout(() => rej(new Error("craft timeout")), 15000);
+                  }),
+                ]);
+              } finally {
+                if (craftTimer) clearTimeout(craftTimer);
+              }
               chestItem = bot.inventory.items().find((i) => i.name === "chest");
               if (chestItem) console.log("[Stash] Crafted a chest for expansion");
               else expandBail = "chest craft completed but produced no chest";
@@ -1960,49 +1988,53 @@ async function placeChestNearStash(
         /* not fatal — placeBlock will try on its own */
       }
 
-      await Promise.race([
-        bot.placeBlock(ground, new Vec3(0, 1, 0)),
-        new Promise<void>((_, rej) => {
-          setTimeout(() => {
-            // "place timeout" returned as the dominant failure (28 of 46) even
-            // after the standing-in-spot fix removed one cause of it, and
-            // "bot ended up standing in the target spot" never appears now. So
-            // a DIFFERENT cause produces the same symptom, and the error string
-            // cannot tell them apart. Record reach and footing: placeBlock needs
-            // the reference block within ~4.5 blocks.
-            const d = bot.entity.position.distanceTo(ground.position);
-            const standingOn = bot.entity.position.floored().equals(ground.position.offset(0, 1, 0))
-              ? " standingOnGround"
-              : "";
-            // Reach and footing are already ruled out: every failure landed at
-            // 1.7-3.1 blocks, well inside the ~4.5 limit, with no standingOn.
-            // Two hypotheses remain. The chest ring is now dense enough that
-            // line of sight to the reference face may be blocked, and bots work
-            // beside the farm water where placement can fail outright.
-            let sight = "?";
-            try {
-              sight = bot.canSeeBlock(ground) ? "visible" : "BLOCKED";
-            } catch {
-              /* helper unavailable on this build */
-            }
-            const feetBlock = bot.blockAt(bot.entity.position)?.name ?? "?";
-            // The neighbour filter reduced place timeouts 15.5/hr to 9/hr but
-            // did not solve them, and in=chest turned out to describe the BOT's
-            // footing rather than the target's neighbours. One hypothesis is
-            // untested: an earlier failure logged "must be holding an item to
-            // place", so the equip may not be completing. Record what is
-            // actually in hand and whether the bot is airborne, since placing
-            // mid-fall off a chest would also fail.
-            const held = bot.heldItem?.name ?? "EMPTY";
-            const onGround = bot.entity.onGround ? "grounded" : "AIRBORNE";
-            rej(
-              new Error(
-                `place timeout (dist=${d.toFixed(1)}${standingOn} sight=${sight} in=${feetBlock} held=${held} ${onGround})`,
-              ),
-            );
-          }, 5000);
-        }),
-      ]);
+      let placeTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          bot.placeBlock(ground, new Vec3(0, 1, 0)),
+          new Promise<void>((_, rej) => {
+            placeTimer = setTimeout(() => {
+              // "place timeout" returned as the dominant failure (28 of 46) even
+              // after the standing-in-spot fix removed one cause of it, and
+              // "bot ended up standing in the target spot" never appears now. So
+              // a DIFFERENT cause produces the same symptom, and the error string
+              // cannot tell them apart. Record reach and footing: placeBlock needs
+              // the reference block within ~4.5 blocks.
+              const pos = bot.entity?.position;
+              const dist = pos ? pos.distanceTo(ground.position).toFixed(1) : "?";
+              const standingOn = pos?.floored().equals(ground.position.offset(0, 1, 0)) ? " standingOnGround" : "";
+              // Reach and footing are already ruled out: every failure landed at
+              // 1.7-3.1 blocks, well inside the ~4.5 limit, with no standingOn.
+              // Two hypotheses remain. The chest ring is now dense enough that
+              // line of sight to the reference face may be blocked, and bots work
+              // beside the farm water where placement can fail outright.
+              let sight = "?";
+              try {
+                sight = bot.canSeeBlock(ground) ? "visible" : "BLOCKED";
+              } catch {
+                /* helper unavailable on this build */
+              }
+              const feetBlock = pos ? (bot.blockAt(pos)?.name ?? "?") : "?";
+              // The neighbour filter reduced place timeouts 15.5/hr to 9/hr but
+              // did not solve them, and in=chest turned out to describe the BOT's
+              // footing rather than the target's neighbours. One hypothesis is
+              // untested: an earlier failure logged "must be holding an item to
+              // place", so the equip may not be completing. Record what is
+              // actually in hand and whether the bot is airborne, since placing
+              // mid-fall off a chest would also fail.
+              const held = bot.heldItem?.name ?? "EMPTY";
+              const onGround = bot.entity ? (bot.entity.onGround ? "grounded" : "AIRBORNE") : "?";
+              rej(
+                new Error(
+                  `place timeout (dist=${dist}${standingOn} sight=${sight} in=${feetBlock} held=${held} ${onGround})`,
+                ),
+              );
+            }, 5000);
+          }),
+        ]);
+      } finally {
+        if (placeTimer) clearTimeout(placeTimer);
+      }
       const placed = bot.findBlock({ matching: (b) => b.name === "chest", maxDistance: 4 });
       if (placed) {
         console.log(`[Stash] Expanded: placed a new chest at ${placed.position} (attempt ${attempts})`);

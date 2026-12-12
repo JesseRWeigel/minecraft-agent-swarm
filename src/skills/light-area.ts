@@ -105,15 +105,20 @@ export const lightAreaSkill: Skill = {
           moves.allow1by1towers = false;
           moves.scafoldingBlocks = [];
           bot.pathfinder.setMovements(moves);
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3)),
-            new Promise<void>((_, rej) =>
-              setTimeout(() => {
-                bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
-                rej(new Error("nav timeout"));
-              }, 8000),
-            ),
-          ]);
+          let navTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3)),
+              new Promise<void>((_, rej) => {
+                navTimer = setTimeout(() => {
+                  bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+                  rej(new Error("nav timeout"));
+                }, 8000);
+              }),
+            ]);
+          } finally {
+            if (navTimer) clearTimeout(navTimer);
+          }
         }
 
         await bot.equip(torch, "hand");
@@ -131,13 +136,21 @@ export const lightAreaSkill: Skill = {
         ) {
           await bot.equip(torch, "hand");
           await bot.lookAt(below.position.offset(0.5, 1, 0.5));
-          const ok = await Promise.race([
-            bot
-              .placeBlock(below, new Vec3(0, 1, 0))
-              .then(() => true)
-              .catch(() => false),
-            new Promise<boolean>((r) => setTimeout(() => r(false), 2000)),
-          ]);
+          let placeTimer: ReturnType<typeof setTimeout> | undefined;
+          let ok = false;
+          try {
+            ok = await Promise.race([
+              bot
+                .placeBlock(below, new Vec3(0, 1, 0))
+                .then(() => true)
+                .catch(() => false),
+              new Promise<boolean>((r) => {
+                placeTimer = setTimeout(() => r(false), 2000);
+              }),
+            ]);
+          } finally {
+            if (placeTimer) clearTimeout(placeTimer);
+          }
           if (ok) placed++;
         }
       } catch {

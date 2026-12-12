@@ -121,22 +121,27 @@ async function handDig(bot: Bot, x: number, y: number, z: number): Promise<boole
   }
   const floating = inWater(bot);
   if (floating) bot.setControlState("jump", true);
-  await Promise.race([
-    bot.dig(b),
-    new Promise<void>((_, rej) =>
-      setTimeout(() => {
-        timedOut = true;
-        rej(new Error("dig timeout"));
-      }, budget),
-    ),
-  ]).catch((err: unknown) => {
+  let digTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      bot.dig(b),
+      new Promise<void>((_, rej) => {
+        digTimer = setTimeout(() => {
+          timedOut = true;
+          rej(new Error("dig timeout"));
+        }, budget);
+      }),
+    ]);
+  } catch (err: unknown) {
     digError = err instanceof Error ? err.message : String(err);
     try {
       bot.stopDigging();
     } catch {
       /* wasn't digging */
     }
-  });
+  } finally {
+    if (digTimer) clearTimeout(digTimer);
+  }
   if (floating) bot.setControlState("jump", false);
   const after = bot.blockAt(pos);
   const gone = !after || after.boundingBox !== "block";
