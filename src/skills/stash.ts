@@ -182,27 +182,14 @@ async function openContainerTimed(bot: Bot, block: Parameters<Bot["openContainer
       /* already gone */
     }
   }
-  let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const openPromise = bot.openContainer(block);
-  openPromise.then(
-    (container) => {
-      if (timedOut) {
-        try {
-          container.close();
-        } catch {
-          /* already closed */
-        }
-      }
-    },
-    () => {},
-  );
+  // Mineflayer open requests listen to the same windowOpen event. A timed-out
+  // request must not close a window a newer request may also have received.
   try {
     return (await Promise.race([
-      openPromise,
+      bot.openContainer(block),
       new Promise((_, rej) => {
         timer = setTimeout(() => {
-          timedOut = true;
           const p = block.position;
           const pos = bot.entity?.position;
           const dist = p && pos ? pos.distanceTo(p).toFixed(1) : "?";

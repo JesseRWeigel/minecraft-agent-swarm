@@ -468,7 +468,9 @@ export const stripMineSkill: Skill = {
               rej(new Error("descend timeout"));
             }, 60000);
           }),
-        ]);
+        ]).finally(() => {
+          if (descendTimer) clearTimeout(descendTimer);
+        });
       } catch {
         // The pathfinder could not route a dig path out of this terrain. That
         // is the common case, not the rare one: 12 of 14 runs stalled within a
@@ -481,8 +483,6 @@ export const stripMineSkill: Skill = {
           const fallback = await digDownTo(bot, targetY);
           console.log(`[Skill] strip_mine pathfinder descent failed; ${fallback}`);
         }
-      } finally {
-        if (descendTimer) clearTimeout(descendTimer);
       }
       // Trust ALTITUDE, never the resolver: eight descents in one hour
       // "succeeded" at y=72 with a y=8 goal — goto resolved without moving

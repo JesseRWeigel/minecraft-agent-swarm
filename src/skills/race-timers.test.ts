@@ -51,6 +51,7 @@ function installFakeTimeouts() {
 
   return {
     pendingCount: () => scheduled.size,
+    hasLongTimer: () => [...scheduled.values()].some(({ dueMs }) => dueMs - nowMs >= 59_000),
     tick,
     drainUntil: async <T>(promise: Promise<T>, maxMs = 120_000, stepMs = 250): Promise<T> => {
       let settled = false;
@@ -151,7 +152,10 @@ test("light_area clears settled walk and placement timers so an early torch walk
   }
 });
 
-test("strip_mine clears settled descent and digSafe timers so they do not interrupt later tunnel walks or digs", async () => {
+test("strip_mine clears settled descent and dig timers when pathfinder succeeds", () => checkStripMineTimers(false));
+test("strip_mine clears the rejected descent timer before fallback", () => checkStripMineTimers(true));
+
+async function checkStripMineTimers(descentRejects: boolean) {
   const clock = installFakeTimeouts();
   try {
     // Cover both possible X-axis headings (+X or -X) chosen by strip_mine's tiebreak.
@@ -188,6 +192,8 @@ test("strip_mine clears settled descent and digSafe timers so they do not interr
     let activeWalkReject: ((err: Error) => void) | null = null;
     let stopDiggingCalls = 0;
     let setGoalNullCalls = 0;
+    let fellBack = false;
+    let staleTimerInFallback = false;
 
     const bot: any = {
       version: "1.21.4",
@@ -203,12 +209,21 @@ test("strip_mine clears settled descent and digSafe timers so they do not interr
         ],
         emptySlotCount: () => 30,
       },
-      blockAt: (p: Vec3) =>
-        blocks.get(key(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))) ?? {
-          name: "air",
-          boundingBox: "empty",
-          position: p,
-        },
+      blockAt: (p: Vec3) => {
+        if (descentRejects && !fellBack && p.equals(new Vec3(500, 30, 500))) {
+          fellBack = true;
+          staleTimerInFallback = clock.hasLongTimer();
+          // End the synthetic descent at the expected depth without modeling shaft physics.
+          bot.entity.position = new Vec3(500, 15, 500);
+        }
+        return (
+          blocks.get(key(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))) ?? {
+            name: "air",
+            boundingBox: "empty",
+            position: p,
+          }
+        );
+      },
       findBlocks: () => [],
       findBlock: () => null,
       equip: async () => {},
@@ -255,6 +270,7 @@ test("strip_mine clears settled descent and digSafe timers so they do not interr
               activeWalkReject = reject;
               setTimeout(() => {
                 activeWalkReject = null;
+                if (descentRejects) return reject(new Error("No path"));
                 bot.entity.position = new Vec3(500, goal.y, 500);
                 resolve();
               }, 500);
@@ -278,19 +294,25 @@ test("strip_mine clears settled descent and digSafe timers so they do not interr
     );
 
     assert.equal(stopDiggingCalls, 0, "settled earlier digSafe timers must not abort later tunnel digs");
-    assert.equal(setGoalNullCalls, 0, "settled GoalY descent timer must not clear tunnel pathfinder goals");
+    assert.equal(
+      setGoalNullCalls,
+      descentRejects ? 1 : 0,
+      "settled GoalY descent timer must not clear tunnel pathfinder goals",
+    );
+    assert.equal(fellBack, descentRejects);
+    assert.equal(staleTimerInFallback, false, "rejected descent must clear its timer before entering fallback");
     assert.match(result.message, /Hit bedrock at step 3! Mined 3 blocks\./);
     assert.equal(clock.pendingCount(), 0, "strip_mine must leave no pending timeout handles after settling");
 
     // Advance past the 60s GoalY descent window after completion to verify it was cleared.
     clock.tick(60_000);
-    assert.equal(setGoalNullCalls, 0);
+    assert.equal(setGoalNullCalls, descentRejects ? 1 : 0);
   } finally {
     clock.restore();
   }
-});
+}
 
-test("withdrawStash clears openContainerTimed timer on fast opens and closes late containers after timeout", async () => {
+test("withdrawStash clears timers without letting an expired open close a live request", async () => {
   const spot = new Vec3(0, 64, 0);
   const chestBlock = { position: spot, name: "chest", getProperties: () => ({ type: "single" }) };
   const diamond = { type: 1, name: "diamond", count: 2 };
@@ -325,12 +347,12 @@ test("withdrawStash clears openContainerTimed timer on fast opens and closes lat
   const after = activeTimeouts();
   assert.ok(after <= before, `withdrawStash leaked ${after - before} openContainerTimed timer(s)`);
 
-  // 2. Fake-clock check: if openContainer times out at 10s (even after bot.entity disappears)
-  //    and resolves late at 10.5s, the late container is closed immediately.
+  // 2. A timed-out listener and a new listener can receive the same windowOpen event.
   const clock = installFakeTimeouts();
   try {
     const lateResolvers: Array<(container: any) => void> = [];
-    let lateClosed = 0;
+    let closeCalls = 0;
+    let withdrawn = 0;
 
     const slowBot: any = {
       version: "1.21.4",
@@ -353,32 +375,41 @@ test("withdrawStash clears openContainerTimed timer on fast opens and closes lat
       removeListener() {},
     };
 
+    const waitForOpen = async (previous: number) => {
+      for (let attempt = 0; lateResolvers.length <= previous && attempt < 100; attempt++) {
+        await clock.flushAsync();
+        if (lateResolvers.length <= previous) clock.tick(50);
+      }
+      assert.ok(lateResolvers.length > previous, "stash request must reach openContainer");
+    };
     const slowPromise = withdrawStash(slowBot, spot, "diamond", 2);
-    await clock.flushAsync();
-    await clock.flushAsync();
+    await waitForOpen(0);
     // Simulate bot entity disappearing mid-open before the 10s timeout fires.
     slowBot.entity = undefined;
     const msg = await clock.drainUntil(slowPromise, 35_000);
     assert.equal(typeof msg, "string");
-    assert.ok(lateResolvers.length >= 1, "expected openContainer to have been called");
     assert.equal(clock.pendingCount(), 0);
 
-    // Late windowOpen packets resolve after openContainerTimed already timed out.
-    for (const resolveLate of lateResolvers) {
-      resolveLate({
-        containerItems: () => [],
-        inventoryStart: 27,
-        close: () => {
-          lateClosed++;
-        },
-      });
-    }
-    await clock.flushAsync();
-    assert.equal(
-      lateClosed,
-      lateResolvers.length,
-      "every container arriving after openContainerTimed timeout must be closed immediately",
-    );
+    const expired = [...lateResolvers];
+    slowBot.entity = { position: spot, onGround: true };
+    const current = withdrawStash(slowBot, spot, "diamond", 2);
+    await waitForOpen(expired.length);
+    const window = {
+      containerItems: () => [diamond],
+      inventoryStart: 27,
+      withdraw: async () => {
+        if (closeCalls) throw new Error("Another request closed this window");
+        withdrawn++;
+      },
+      close: () => {
+        closeCalls++;
+      },
+    };
+    for (const resolve of lateResolvers) resolve(window);
+    await clock.drainUntil(current);
+    assert.equal(withdrawn, 1, "the live request can use its shared window");
+    assert.equal(closeCalls, 1, "only the live request may close the shared window");
+    assert.equal(clock.pendingCount(), 0);
   } finally {
     clock.restore();
   }
