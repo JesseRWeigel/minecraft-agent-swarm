@@ -23,6 +23,7 @@ import { travelBudgetMs, DEEP_TRAVEL_MS, MAX_TRAVEL_LEGS, LOOKAT_RETRY_MS, legWo
 import { canHarvest, harvestAdvice } from "./tool-tier.js";
 import { tooHighForFurniture, furnitureRefusal } from "./place-guard.js";
 import { getGeneratedSkillNames, skillRegistry } from "../skills/registry.js";
+import type { Skill } from "../skills/types.js";
 import { runSkill } from "../skills/executor.js";
 import { checkRetiredWithParole, getSkillStats } from "../skills/reliability.js";
 import { runNeuralCombat } from "../neural/combat.js";
@@ -35,7 +36,7 @@ import {
 } from "../skills/stash.js";
 import { getStashSession } from "./stash-session.js";
 import { clearResourceRequest, offerResource, requestResource } from "./bulletin.js";
-import { RESUMABLE_PROTOCOL } from "./memory.js";
+import { isSkillCrash, RESUMABLE_PROTOCOL } from "./memory.js";
 import { config } from "../config.js";
 
 import { STASH_POS } from "./role.js";
@@ -291,10 +292,6 @@ async function executeActionInner(
       case "invoke_skill": {
         const name = params.skill as string;
         if (!name) return "invoke_skill needs a 'skill' param.";
-        if (checkRetiredWithParole(name)) {
-          const st = getSkillStats(name);
-          return `Skill '${name}' is RETIRED (${st?.successes}/${st?.attempts} success rate — it doesn't work). Use generate_skill to create a better version, or do it with basic actions.`;
-        }
         const skill = skillRegistry.get(name);
         if (!skill) {
           // Fallback: if the skill name is actually a built-in action, execute it directly
@@ -318,39 +315,7 @@ async function executeActionInner(
           }
           return `Skill '${name}' not found. Try generate_skill to create it.`;
         }
-        let skillResult = await runSkill(bot, skill, params);
-        // AUTO-CONTINUE. Skills that bank progress return "…again to continue"
-        // and depend on the model re-invoking promptly. It doesn't: Forge
-        // closed 75→50 blocks toward the lava, then wandered onto a mountain
-        // for an hour. When a skill explicitly asks for its own continuation,
-        // granting it is the bot following its own plan — the same class as
-        // the deterministic overrides in brain.ts, not a decision taken away
-        // from the model. Bounded, and only while the skill keeps asking.
-        // 8 for the portal (up from 3 for everything else): the 142-block
-        // quarry trek covers huge ground per invocation (run 405: 146→31 in
-        // one march) but three continuations end one short of arrival, the
-        // bot yo-yos home on village chores, and the next attempt restarts
-        // from scratch. Each continuation only fires while the skill itself
-        // keeps asking, so the bound stays honest.
-        const contLimit = name === "build_nether_portal" ? 8 : 3;
-        for (let cont = 0; cont < contLimit && RESUMABLE_PROTOCOL.test(skillResult); cont++) {
-          console.log(`[Skill] auto-continue ${cont + 1}/${contLimit} for "${name}"`);
-          skillResult = await runSkill(bot, skill, params);
-        }
-        // Voyager-style refinement: a dynamic skill that failed with a CODE
-        // error (not a precondition) gets its source + error fed back to the
-        // LLM for a fix. Fire-and-forget — the bot keeps playing meanwhile.
-        const looksLikeCodeBug =
-          /is not a function|Cannot read|ReferenceError|TypeError|is not defined|timed out after/i.test(skillResult);
-        const looksLikePrecondition = /need|missing|not enough|no trees|no water|gather|explore first/i.test(
-          skillResult,
-        );
-        if (looksLikeCodeBug && !looksLikePrecondition && getGeneratedSkillNames().includes(name)) {
-          import("../skills/generator.js")
-            .then(({ refineSkill }) => refineSkill(name, skillResult))
-            .catch((e) => console.warn(`[Refine] ${name}:`, e.message));
-        }
-        return skillResult;
+        return await executeRegisteredSkill(bot, name, skill, params);
       }
       case "neural_combat":
       case "neural_navigation": {
@@ -387,7 +352,7 @@ async function executeActionInner(
         // Check if this is a registered skill
         const skill = skillRegistry.get(action);
         if (skill) {
-          return await runSkill(bot, skill, params);
+          return await executeRegisteredSkill(bot, action, skill, params);
         }
         return `Unknown action: ${action}`;
       }
@@ -395,6 +360,49 @@ async function executeActionInner(
   } catch (err: any) {
     return `Action failed: ${err.message || err}`;
   }
+}
+
+async function executeRegisteredSkill(
+  bot: Bot,
+  name: string,
+  skill: Skill,
+  params: Record<string, any>,
+): Promise<string> {
+  if (checkRetiredWithParole(name)) {
+    const st = getSkillStats(name);
+    return `Skill '${name}' is RETIRED (${st?.successes}/${st?.attempts} success rate — it doesn't work). Use generate_skill to create a better version, or do it with basic actions.`;
+  }
+  let skillResult = await runSkill(bot, skill, params);
+  // AUTO-CONTINUE. Skills that bank progress return "…again to continue"
+  // and depend on the model re-invoking promptly. It doesn't: Forge
+  // closed 75→50 blocks toward the lava, then wandered onto a mountain
+  // for an hour. When a skill explicitly asks for its own continuation,
+  // granting it is the bot following its own plan — the same class as
+  // the deterministic overrides in brain.ts, not a decision taken away
+  // from the model. Bounded, and only while the skill keeps asking.
+  // 8 for the portal (up from 3 for everything else): the 142-block
+  // quarry trek covers huge ground per invocation (run 405: 146→31 in
+  // one march) but three continuations end one short of arrival, the
+  // bot yo-yos home on village chores, and the next attempt restarts
+  // from scratch. Each continuation only fires while the skill itself
+  // keeps asking, so the bound stays honest.
+  const contLimit = name === "build_nether_portal" ? 8 : 3;
+  for (let cont = 0; cont < contLimit && !isSkillCrash(skillResult) && RESUMABLE_PROTOCOL.test(skillResult); cont++) {
+    console.log(`[Skill] auto-continue ${cont + 1}/${contLimit} for "${name}"`);
+    skillResult = await runSkill(bot, skill, params);
+  }
+  // Voyager-style refinement: a dynamic skill that failed with a CODE
+  // error (not a precondition) gets its source + error fed back to the
+  // LLM for a fix. Fire-and-forget — the bot keeps playing meanwhile.
+  const looksLikeCodeBug =
+    /is not a function|Cannot read|ReferenceError|TypeError|is not defined|timed out after/i.test(skillResult);
+  const looksLikePrecondition = /need|missing|not enough|no trees|no water|gather|explore first/i.test(skillResult);
+  if (looksLikeCodeBug && !looksLikePrecondition && getGeneratedSkillNames().includes(name)) {
+    import("../skills/generator.js")
+      .then(({ refineSkill }) => refineSkill(name, skillResult))
+      .catch((e) => console.warn(`[Refine] ${name}:`, e.message));
+  }
+  return skillResult;
 }
 
 /** How far from base a bot may roam before gather_wood pulls it home first.
