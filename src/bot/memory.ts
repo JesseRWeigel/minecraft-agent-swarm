@@ -438,12 +438,16 @@ export class BotMemoryStore {
     // Show last 5 skill actions first — helps LLM detect spin loops and avoid repeating
     if (this.memory.skillHistory.length > 0) {
       const recent = this.memory.skillHistory.slice(-5);
-      // Check if the bot is spinning: same skill repeated 3+ times with no-op notes
-      const skillNames = recent.map((s) => s.skill);
-      const dominant = skillNames.find((s) => skillNames.filter((x) => x === s).length >= 3);
-      const spinWarning = dominant
-        ? ` ⚠ WARNING: You have called '${dominant}' ${skillNames.filter((x) => x === dominant).length} times in a row — DO SOMETHING DIFFERENT!`
-        : "";
+      // Only the current uninterrupted streak can be "in a row."
+      const latest = recent[recent.length - 1];
+      let streak = 1;
+      while (streak < recent.length && recent[recent.length - 1 - streak].skill === latest.skill) streak++;
+      const repeatAdvice =
+        !latest.success && isResumableProgress(latest.notes)
+          ? "CHECK WHETHER PROGRESS IS CHANGING BEFORE REPEATING."
+          : "DO SOMETHING DIFFERENT!";
+      const spinWarning =
+        streak >= 3 ? ` ⚠ WARNING: You have called '${latest.skill}' ${streak} times in a row — ${repeatAdvice}` : "";
       const recentDesc = recent
         .map((s) => {
           const icon = s.success ? "✓" : "✗";

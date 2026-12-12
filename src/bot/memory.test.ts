@@ -593,3 +593,32 @@ test("memory: resumable progress with a resource phrase never seeds a restart bl
     cleanup();
   }
 });
+
+test("memory: repeat warning refers only to the current consecutive streak", () => {
+  const { store, cleanup } = tmpStore();
+  try {
+    for (const skill of ["scout", "chop", "scout", "smelt", "scout"]) {
+      store.recordSkillAttempt(skill, false, 5, "no progress");
+    }
+    assert.doesNotMatch(store.getMemoryContext(), /WARNING/);
+    for (let i = 0; i < 2; i++) store.recordSkillAttempt("scout", false, 5, "no progress");
+    assert.match(store.getMemoryContext(), /called 'scout' 3 times in a row/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("memory: repeated clean hand-backs prompt a progress check instead of abandoning the skill", () => {
+  const { store, cleanup } = tmpStore();
+  try {
+    for (const blocks of [30, 19, 8]) {
+      store.recordSkillAttempt("walkToLava", false, 5, `Still ${blocks} blocks away; retry to continue.`);
+    }
+    const ctx = store.getMemoryContext();
+    assert.match(ctx, /called 'walkToLava' 3 times in a row — CHECK WHETHER PROGRESS IS CHANGING/);
+    assert.match(ctx, /SKILLS READY TO CONTINUE[^.]*walkToLava/);
+    assert.doesNotMatch(ctx, /DO SOMETHING DIFFERENT/);
+  } finally {
+    cleanup();
+  }
+});
