@@ -106,9 +106,13 @@ export function isSkillCrash(notes: string): boolean {
  */
 export const RESUMABLE_PROTOCOL = /again to continue|retry to continue/i;
 
+function isResumableProgress(notes: string): boolean {
+  return !isSkillCrash(notes) && RESUMABLE_PROTOCOL.test(notes || "");
+}
+
 export function isPreconditionFailure(notes: string): boolean {
   if (isSkillCrash(notes)) return false;
-  if (RESUMABLE_PROTOCOL.test(notes || "")) return true;
+  if (isResumableProgress(notes)) return true;
   const lower = (notes || "").toLowerCase();
   return PRECONDITION_KEYWORDS.some((k) => lower.includes(k.toLowerCase()));
 }
@@ -474,6 +478,7 @@ export class BotMemoryStore {
     if (brokenSet.size > 0 || skills.length > 0) {
       const brokenLabel: string[] = [];
       const preconditionLabel: string[] = [];
+      const resumableLabel: string[] = [];
       const normalStats: string[] = [];
       for (const skill of brokenSet) {
         brokenLabel.push(`${skill} (historically broken)`);
@@ -483,13 +488,18 @@ export class BotMemoryStore {
         const attempts = this.memory.skillHistory.filter((s) => s.skill === skill);
         const successes = attempts.filter((a) => a.success).length;
         const realFailures = attempts.filter((a) => !a.success && !isPreconditionFailure(a.notes || ""));
-        const preconditionFailures = attempts.filter((a) => !a.success && isPreconditionFailure(a.notes || ""));
+        const latest = attempts[attempts.length - 1];
+        const preconditionFailures = attempts.filter(
+          (a) => !a.success && !isResumableProgress(a.notes || "") && isPreconditionFailure(a.notes || ""),
+        );
         // Static skills (fixable TypeScript source) should never be shown as permanently broken
         // based on history alone — a bug fix can change everything. Show normal stats for them.
         const isStatic = BotMemoryStore.STATIC_SKILL_NAMES.has(skill);
         if (!isStatic && successes === 0 && realFailures.length >= 2) {
           // No successes, at least 2 genuine failures — truly broken (dynamic skills only)
           brokenLabel.push(`${skill} (failed ${attempts.length}/${attempts.length} times)`);
+        } else if (!latest.success && isResumableProgress(latest.notes || "")) {
+          resumableLabel.push(skill);
         } else if (successes === 0 && preconditionFailures.length >= 2 && realFailures.length === 0) {
           // All failures are precondition misses (no trees, no materials, etc.) — skill works, just needs resources
           preconditionLabel.push(`${skill} (needs resources — explore/gather first)`);
@@ -507,6 +517,9 @@ export class BotMemoryStore {
         parts.push(
           `SKILLS WAITING FOR RESOURCES (these work fine — just need prerequisites): ${preconditionLabel.join(", ")}`,
         );
+      }
+      if (resumableLabel.length > 0) {
+        parts.push(`SKILLS READY TO CONTINUE (partial progress recorded): ${resumableLabel.join(", ")}`);
       }
       if (normalStats.length > 0) {
         parts.push(`SKILL PERFORMANCE: ${normalStats.join(", ")}`);
@@ -592,7 +605,9 @@ export class BotMemoryStore {
       const recent = attempts.slice(-3);
       // Only pre-block if the last 2+ attempts were all precondition failures
       if (recent.length < 2) continue;
-      const allPrecondition = recent.every((a) => !a.success && isPreconditionFailure(a.notes || ""));
+      const allPrecondition = recent.every(
+        (a) => !a.success && !isResumableProgress(a.notes || "") && isPreconditionFailure(a.notes || ""),
+      );
       if (!allPrecondition) continue;
 
       const lastNotes = recent[recent.length - 1].notes || "";

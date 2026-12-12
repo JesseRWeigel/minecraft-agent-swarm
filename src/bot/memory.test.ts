@@ -571,7 +571,24 @@ test("memory: resumable hand-backs do not mark a dynamic skill broken in context
 
     const ctx = store.getMemoryContext();
     assert.doesNotMatch(ctx, /BROKEN SKILLS[^.]*walkToLava/);
-    assert.match(ctx, /SKILLS WAITING FOR RESOURCES[^.]*walkToLava/);
+    assert.match(ctx, /SKILLS READY TO CONTINUE[^.]*walkToLava/);
+    assert.doesNotMatch(ctx, /SKILLS WAITING FOR RESOURCES[^.]*walkToLava/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("memory: resumable progress with a resource phrase never seeds a restart block", () => {
+  const { store, cleanup } = tmpStore();
+  try {
+    for (const skill of ["light_area", "build_farm"]) {
+      store.recordSkillAttempt(skill, false, 5, "No torches in inventory.");
+    }
+    store.recordSkillAttempt("light_area", false, 5, "No torches used; first area finished — retry to continue.");
+    store.recordSkillAttempt("build_farm", false, 5, "No water found within 96 blocks.");
+    const blocks = store.getSessionPreconditionBlocks();
+    assert.equal(blocks.has("light_area"), false);
+    assert.match(blocks.get("build_farm") ?? "", /No water found/);
   } finally {
     cleanup();
   }
