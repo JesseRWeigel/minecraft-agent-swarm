@@ -482,14 +482,8 @@ export class BotMemoryStore {
         if (brokenSet.has(skill)) continue;
         const attempts = this.memory.skillHistory.filter((s) => s.skill === skill);
         const successes = attempts.filter((a) => a.success).length;
-        const realFailures = attempts.filter(
-          (a) =>
-            !a.success && !PRECONDITION_KEYWORDS.some((k) => (a.notes || "").toLowerCase().includes(k.toLowerCase())),
-        );
-        const preconditionFailures = attempts.filter(
-          (a) =>
-            !a.success && PRECONDITION_KEYWORDS.some((k) => (a.notes || "").toLowerCase().includes(k.toLowerCase())),
-        );
+        const realFailures = attempts.filter((a) => !a.success && !isPreconditionFailure(a.notes || ""));
+        const preconditionFailures = attempts.filter((a) => !a.success && isPreconditionFailure(a.notes || ""));
         // Static skills (fixable TypeScript source) should never be shown as permanently broken
         // based on history alone — a bug fix can change everything. Show normal stats for them.
         const isStatic = BotMemoryStore.STATIC_SKILL_NAMES.has(skill);
@@ -539,10 +533,7 @@ export class BotMemoryStore {
       if (broken.has(skill)) continue;
       const attempts = this.memory.skillHistory.filter((s) => s.skill === skill);
       const successes = attempts.filter((a) => a.success).length;
-      const realFailures = attempts.filter(
-        (a) =>
-          !a.success && !PRECONDITION_KEYWORDS.some((k) => (a.notes || "").toLowerCase().includes(k.toLowerCase())),
-      );
+      const realFailures = attempts.filter((a) => !a.success && !isPreconditionFailure(a.notes || ""));
       // Only flag as broken if there are REAL failures (not just precondition misses like "no trees").
       // Static skills (fixable source code) are excluded — historical crashes don't mean unfixable.
       const isStatic = BotMemoryStore.STATIC_SKILL_NAMES.has(skill);
@@ -601,12 +592,10 @@ export class BotMemoryStore {
       const recent = attempts.slice(-3);
       // Only pre-block if the last 2+ attempts were all precondition failures
       if (recent.length < 2) continue;
-      const allPrecondition = recent.every(
-        (a) => !a.success && PRECONDITION_KEYWORDS.some((k) => a.notes.toLowerCase().includes(k.toLowerCase())),
-      );
+      const allPrecondition = recent.every((a) => !a.success && isPreconditionFailure(a.notes || ""));
       if (!allPrecondition) continue;
 
-      const lastNotes = recent[recent.length - 1].notes;
+      const lastNotes = recent[recent.length - 1].notes || "";
       if (/no water found/i.test(lastNotes)) {
         result.set(skill, "No water found within 96 blocks — explore to find a river or pond, then retry build_farm");
       } else if (/cannot find.*wool|need.*wool/i.test(lastNotes)) {
