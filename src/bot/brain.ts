@@ -4987,7 +4987,9 @@ export class BotBrain {
       }
       if (capture) {
         const skillName = action === "invoke_skill" ? (params.skill as string) : action;
-        const skillSuccess = this.skillOutcomeReader(this.bot, skillName);
+        const skillSuccess = result.startsWith("Already running skill ")
+          ? undefined
+          : this.skillOutcomeReader(this.bot, skillName);
         const observation = this.executionObservation(capture, result, skillSuccess ?? null);
         this.outcomeForExecution(capture, action, result, skillSuccess, observation.payloadRef);
       }

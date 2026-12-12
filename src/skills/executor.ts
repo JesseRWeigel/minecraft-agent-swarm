@@ -24,9 +24,14 @@ export { registerBotMemory };
 type ActiveSkillState = {
   skill: Skill;
   abortController: AbortController;
-  promise: Promise<SkillResult>;
   startTime: number;
 };
+
+type PhaseRunOutcome =
+  | { kind: "completed"; result: SkillResult }
+  | { kind: "gather_failed"; message: string }
+  | { kind: "gather_crashed"; message: string }
+  | { kind: "interrupted" };
 
 // Per-bot skill state — keyed by bot instance so multiple bots don't interfere.
 const activeSkillMap = new Map<Bot, ActiveSkillState>();
@@ -95,70 +100,20 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
   const abortController = new AbortController();
   const { signal } = abortController;
   const startTime = Date.now();
+  const state: ActiveSkillState = { skill, abortController, startTime };
+  activeSkillMap.set(bot, state);
+  lastSkillOutcome.delete(bot);
 
   console.log(`[Skill] Starting "${skill.name}"`);
 
+  let settled = false;
   const progress = (p: SkillProgress) => {
+    if (settled) return;
     updateOverlay({ skillProgress: p });
     if (p.message) {
       console.log(`[Skill] ${skill.name}: ${p.phase} — ${p.message} (${Math.round(p.progress * 100)}%)`);
     }
   };
-
-  // Phase 1: Gather materials
-  progress({
-    skillName: skill.name,
-    phase: "Checking materials",
-    progress: 0,
-    message: "Scanning inventory...",
-    active: true,
-  });
-
-  const materialsNeeded = skill.estimateMaterials(bot, params);
-  const materialsList = Object.entries(materialsNeeded);
-
-  if (materialsList.length > 0) {
-    const summary = materialsList.map(([k, v]) => `${v}x ${k}`).join(", ");
-    console.log(`[Skill] Materials needed: ${summary}`);
-
-    try {
-      const gatherResult = await gatherMaterials(bot, materialsNeeded, signal, (msg, pct) => {
-        progress({
-          skillName: skill.name,
-          phase: "Gathering materials",
-          progress: pct * 0.3,
-          message: msg,
-          active: true,
-        });
-      });
-
-      if (!gatherResult.success) {
-        progress({ skillName: skill.name, phase: "Failed", progress: 0, message: gatherResult.message, active: false });
-        return `Skill ${skill.name} failed: ${gatherResult.message}`;
-      }
-    } catch (err: any) {
-      progress({ skillName: skill.name, phase: "Failed", progress: 0, message: err.message, active: false });
-      return `Skill ${skill.name} crashed during gathering: ${err.message}`;
-    }
-  }
-
-  if (signal.aborted) {
-    progress({ skillName: skill.name, phase: "Aborted", progress: 0, message: "Interrupted!", active: false });
-    return `Skill ${skill.name} was interrupted.`;
-  }
-
-  // Phase 2: Execute the skill. This skill is now the pathfinder's legitimate
-  // owner — advance the nav generation so any earlier walk (a zombie skill's
-  // still-unwinding safeGoto) stops retrying itself back into contention.
-  bumpNavGeneration(bot);
-  const skillPromise = skill.execute(bot, params, signal, (p) => {
-    progress({
-      ...p,
-      progress: 0.3 + p.progress * 0.7, // Remap: gathering = 0-30%, execution = 30-100%
-    });
-  });
-
-  activeSkillMap.set(bot, { skill, abortController, promise: skillPromise, startTime });
 
   // Skill chatter — bot narrates every 30s so the stream isn't dead air during long skills
   const SKILL_QUIPS = [
@@ -173,24 +128,26 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
     "The process is the journey. Or something. I don't know, I'm busy.",
   ];
   const chatterInterval = setInterval(() => {
-    if (activeSkillMap.has(bot)) {
+    if (!settled && activeSkillMap.get(bot) === state) {
       const quip = SKILL_QUIPS[Math.floor(Math.random() * SKILL_QUIPS.length)];
       bot.chat(quip);
     }
   }, 30000);
+  chatterInterval.unref?.();
 
   // HARD WATCHDOG: a skill that blocks in an unbounded call (e.g. a
-  // pathfinder.goto to an unreachable goal, or bot.dig on a stuck block) never
-  // observes the abort signal, so it freezes the bot's ENTIRE brain loop
-  // indefinitely. Atlas + Flora were frozen ~13h inside a hung strip_mine.
-  // Race the skill against a hard timeout that force-stops movement and RETURNS,
-  // freeing the brain regardless of what the skill's internal await is doing.
+  // pathfinder.goto to an unreachable goal, or bot.dig on a stuck block in
+  // either Phase 1 material gathering or Phase 2 execution) never observes the
+  // abort signal, so it freezes the bot's ENTIRE brain loop indefinitely.
+  // Atlas + Flora were frozen ~13h inside a hung strip_mine. Race the entire
+  // skill run against a hard timeout that force-stops movement and RETURNS,
+  // freeing the brain regardless of what internal await is blocked.
   // Skills may declare a longer budget (strip_mine's diamond run is a
   // hike + 130-block descent + tunnel and died at 240s mid-journey in run
   // 370, y=-14 of -58); every phase inside such skills is itself time-boxed.
   const MAX_SKILL_MS = skill.timeoutMs ?? 240_000;
   let watchdog: ReturnType<typeof setTimeout> | null = null;
-  const timeoutPromise = new Promise<{ success: boolean; message: string }>((resolve) => {
+  const timeoutPromise = new Promise<PhaseRunOutcome>((resolve) => {
     watchdog = setTimeout(() => {
       // Deliberate takeover: the skill being killed must not retry its walks.
       bumpNavGeneration(bot);
@@ -207,29 +164,107 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
       } catch {
         /* wasn't digging */
       }
-      abortController.abort();
       resolve({
-        success: false,
-        message: `${skill.name} timed out after ${MAX_SKILL_MS / 1000}s — aborted to free the bot.`,
+        kind: "completed",
+        result: {
+          success: false,
+          message: `${skill.name} timed out after ${MAX_SKILL_MS / 1000}s — aborted to free the bot.`,
+        },
       });
+      abortController.abort();
     }, MAX_SKILL_MS);
-    watchdog.unref?.();
   });
 
+  const runPhases = async (): Promise<PhaseRunOutcome> => {
+    // Phase 1: Gather materials
+    progress({
+      skillName: skill.name,
+      phase: "Checking materials",
+      progress: 0,
+      message: "Scanning inventory...",
+      active: true,
+    });
+
+    if (signal.aborted) return { kind: "interrupted" };
+
+    const materialsNeeded = skill.estimateMaterials(bot, params);
+    const materialsList = Object.entries(materialsNeeded);
+
+    if (materialsList.length > 0) {
+      const summary = materialsList.map(([k, v]) => `${v}x ${k}`).join(", ");
+      console.log(`[Skill] Materials needed: ${summary}`);
+      bumpNavGeneration(bot);
+
+      try {
+        const gatherResult = await gatherMaterials(bot, materialsNeeded, signal, (msg, pct) => {
+          progress({
+            skillName: skill.name,
+            phase: "Gathering materials",
+            progress: pct * 0.3,
+            message: msg,
+            active: true,
+          });
+        });
+
+        if (signal.aborted) return { kind: "interrupted" };
+        if (!gatherResult.success) {
+          return { kind: "gather_failed", message: gatherResult.message };
+        }
+      } catch (err: any) {
+        if (signal.aborted) return { kind: "interrupted" };
+        return { kind: "gather_crashed", message: err?.message ?? String(err) };
+      }
+    }
+
+    if (signal.aborted) return { kind: "interrupted" };
+
+    // Phase 2: Execute the skill. This skill is now the pathfinder's legitimate
+    // owner — advance the nav generation so any earlier walk (a zombie skill's
+    // still-unwinding safeGoto) stops retrying itself back into contention.
+    bumpNavGeneration(bot);
+    const result = await skill.execute(bot, params, signal, (p) => {
+      progress({
+        ...p,
+        progress: 0.3 + p.progress * 0.7, // Remap: gathering = 0-30%, execution = 30-100%
+      });
+    });
+    return { kind: "completed", result };
+  };
+
+  const recordAttempt = (success: boolean, durationSeconds: number, notes: string) => {
+    const memStore = getBotMemoryStore(bot);
+    if (memStore) {
+      memStore.recordSkillAttempt(skill.name, success, durationSeconds, notes);
+    } else {
+      recordSkillAttempt(skill.name, success, durationSeconds, notes);
+    }
+  };
+
   try {
-    const result = await Promise.race([skillPromise, timeoutPromise]);
+    const outcome = await Promise.race([runPhases(), timeoutPromise]);
+
+    if (outcome.kind === "interrupted") {
+      lastSkillOutcome.set(bot, { skill: skill.name, success: false });
+      progress({ skillName: skill.name, phase: "Aborted", progress: 0, message: "Interrupted!", active: false });
+      return `Skill ${skill.name} was interrupted.`;
+    }
+    if (outcome.kind === "gather_failed") {
+      lastSkillOutcome.set(bot, { skill: skill.name, success: false });
+      progress({ skillName: skill.name, phase: "Failed", progress: 0, message: outcome.message, active: false });
+      return `Skill ${skill.name} failed: ${outcome.message}`;
+    }
+    if (outcome.kind === "gather_crashed") {
+      lastSkillOutcome.set(bot, { skill: skill.name, success: false });
+      progress({ skillName: skill.name, phase: "Failed", progress: 0, message: outcome.message, active: false });
+      return `Skill ${skill.name} crashed during gathering: ${outcome.message}`;
+    }
+
+    const { result } = outcome;
     const durationSeconds = (Date.now() - startTime) / 1000;
 
     // Hand the brain the real answer instead of making it guess from prose.
     lastSkillOutcome.set(bot, { skill: skill.name, success: result.success });
-
-    // Record skill attempt in per-bot memory (fallback to singleton for non-registered bots)
-    const memStore = getBotMemoryStore(bot);
-    if (memStore) {
-      memStore.recordSkillAttempt(skill.name, result.success, durationSeconds, result.message);
-    } else {
-      recordSkillAttempt(skill.name, result.success, durationSeconds, result.message);
-    }
+    recordAttempt(result.success, durationSeconds, result.message);
 
     progress({
       skillName: skill.name,
@@ -242,24 +277,23 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
     console.log(`[Skill] "${skill.name}" finished: ${result.message}`);
     return result.message;
   } catch (err: any) {
+    const errMessage = err?.message ?? String(err);
     const durationSeconds = (Date.now() - startTime) / 1000;
     lastSkillOutcome.set(bot, { skill: skill.name, success: false });
-    const memStore = getBotMemoryStore(bot);
-    if (memStore) {
-      memStore.recordSkillAttempt(skill.name, false, durationSeconds, `Crashed: ${err.message}`);
-    } else {
-      recordSkillAttempt(skill.name, false, durationSeconds, `Crashed: ${err.message}`);
-    }
+    recordAttempt(false, durationSeconds, `Crashed: ${errMessage}`);
 
     // The message alone hid a null-pointer for an hour — six identical
     // "reading 'x'" crashes with no line number. The stack goes to the log;
     // the model still gets the short form.
-    console.error(`[Skill] "${skill.name}" crash stack:\n${err.stack ?? err.message}`);
-    progress({ skillName: skill.name, phase: "Crashed", progress: 0, message: err.message, active: false });
-    return `Skill ${skill.name} crashed: ${err.message}`;
+    console.error(`[Skill] "${skill.name}" crash stack:\n${err?.stack ?? errMessage}`);
+    progress({ skillName: skill.name, phase: "Crashed", progress: 0, message: errMessage, active: false });
+    return `Skill ${skill.name} crashed: ${errMessage}`;
   } finally {
+    settled = true;
     if (watchdog) clearTimeout(watchdog);
     clearInterval(chatterInterval);
-    activeSkillMap.delete(bot);
+    if (activeSkillMap.get(bot) === state) {
+      activeSkillMap.delete(bot);
+    }
   }
 }

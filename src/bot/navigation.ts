@@ -1094,8 +1094,8 @@ const BULK = new Set([
   "mud",
 ]);
 
-export async function shedJunk(bot: Bot, minFree = 2, allowBulk = false): Promise<number> {
-  if (bot.inventory.emptySlotCount() >= minFree) return 0;
+export async function shedJunk(bot: Bot, minFree = 2, allowBulk = false, signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted || bot.inventory.emptySlotCount() >= minFree) return 0;
   const JUNK = new Set([
     "cobblestone",
     "cobbled_deepslate",
@@ -1110,7 +1110,7 @@ export async function shedJunk(bot: Bot, minFree = 2, allowBulk = false): Promis
   ]);
   let tossed = 0;
   for (const it of bot.inventory.items()) {
-    if (bot.inventory.emptySlotCount() >= minFree) break;
+    if (signal?.aborted || bot.inventory.emptySlotCount() >= minFree) break;
     if (JUNK.has(it.name)) {
       await bot.toss(it.type, null, it.count).catch(() => {});
       tossed++;
@@ -1126,7 +1126,7 @@ export async function shedJunk(bot: Bot, minFree = 2, allowBulk = false): Promis
       .filter((it) => it.name === "coal")
       .sort((x, y) => y.count - x.count);
     for (const it of coal.slice(1)) {
-      if (bot.inventory.emptySlotCount() >= minFree) break;
+      if (signal?.aborted || bot.inventory.emptySlotCount() >= minFree) break;
       await bot.toss(it.type, null, it.count).catch(() => {});
       tossed++;
       console.log(`[Pocket] ${bot.username} dropped ${it.count} spare coal (one stack kept)`);
@@ -1138,7 +1138,7 @@ export async function shedJunk(bot: Bot, minFree = 2, allowBulk = false): Promis
       .filter((it) => BULK.has(it.name) && !FOOD_DROP.test(it.name))
       .sort((x, y) => y.count - x.count);
     for (const it of bulk) {
-      if (bot.inventory.emptySlotCount() >= minFree) break;
+      if (signal?.aborted || bot.inventory.emptySlotCount() >= minFree) break;
       await bot.toss(it.type, null, it.count).catch(() => {});
       tossed++;
       console.log(`[Pocket] ${bot.username} dropped ${it.count} ${it.name} to make room for food`);
@@ -1164,9 +1164,53 @@ function logDrop(
   );
 }
 
-export async function collectNearbyDrops(bot: Bot, radius = 8, maxMs = 8000): Promise<void> {
+type DropCollectionControl = {
+  signal: AbortSignal;
+  walk: (goal: InstanceType<typeof goals.GoalBlock>) => Promise<void>;
+};
+
+/** Bound a pickup-only fallback dig and cancel its timer before another action can dig. */
+async function digPickupLeaf(bot: Bot, leaf: Parameters<Bot["dig"]>[0], signal?: AbortSignal): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: () => void = () => {};
+  const end = new Promise<never>((_, reject) => {
+    const stop = (reason: string) => {
+      try {
+        bot.stopDigging();
+      } catch {
+        /* wasn't digging */
+      }
+      reject(new Error(reason));
+    };
+    onAbort = () => stop("Drop collection interrupted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => stop("leaf dig timeout"), 5000);
+  });
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => {
+        if (signal?.aborted) throw new Error("Drop collection interrupted");
+        return bot.dig(leaf);
+      }),
+      end,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export async function collectNearbyDrops(
+  bot: Bot,
+  radius = 8,
+  maxMs = 8000,
+  control?: DropCollectionControl,
+): Promise<void> {
+  const signal = control?.signal;
+  if (signal?.aborted) return;
   const start = Date.now();
   await new Promise((r) => setTimeout(r, 800)); // let drops finish falling
+  if (signal?.aborted) return;
   const tried = new Set<number>();
   // Run 651: Flora killed four chickens at 1.4 blocks and "picked up no
   // meat". Count what the client can see and what the pack gained.
@@ -1174,7 +1218,7 @@ export async function collectNearbyDrops(bot: Bot, radius = 8, maxMs = 8000): Pr
     (e) => e.name === "item" && e.position.distanceTo(bot.entity.position) < radius,
   ).length;
   const slotsBefore = bot.inventory.items().reduce((n, i) => n + i.count, 0);
-  while (Date.now() - start < maxMs) {
+  while (!signal?.aborted && Date.now() - start < maxMs) {
     const drop = Object.values(bot.entities)
       .filter((e) => e.name === "item" && !tried.has(e.id) && e.position.distanceTo(bot.entity.position) < radius)
       .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
@@ -1192,17 +1236,22 @@ export async function collectNearbyDrops(bot: Bot, radius = 8, maxMs = 8000): Pr
     })();
     const startGap = drop.position.distanceTo(bot.entity.position);
     if (bot.inventory.emptySlotCount() === 0 && FOOD_DROP.test(itemName)) {
-      await shedJunk(bot, 1, true).catch(() => {});
+      await shedJunk(bot, 1, true, signal).catch(() => {});
     }
+    if (signal?.aborted) return;
     const countBefore = bot.inventory.items().reduce((n, i) => n + i.count, 0);
     let walkNote = "arrived";
     try {
       // Stand exactly on the drop's block — GoalNear(r=1) can stop just outside
       // the pickup radius. An unreachable drop falls through to the next one.
       const p = drop.position.floored();
-      await safeGoto(bot, new goals.GoalBlock(p.x, p.y, p.z), 6000);
+      const goal = new goals.GoalBlock(p.x, p.y, p.z);
+      if (control) await control.walk(goal);
+      else await safeGoto(bot, goal, 6000);
+      if (signal?.aborted) return;
       await new Promise((r) => setTimeout(r, 400)); // pickup tick
     } catch (e) {
+      if (signal?.aborted) return;
       walkNote = `walk failed: ${((e as Error)?.message ?? String(e)).slice(0, 50)}`;
       // Drop lodged in the canopy? Punch out the leaf it rests on/in so it
       // falls to walkable ground, then allow one retry. Leaf-lodged drops were
@@ -1212,28 +1261,19 @@ export async function collectNearbyDrops(bot: Bot, radius = 8, maxMs = 8000): Pr
         const under = bot.blockAt(drop.position.floored().offset(0, -1, 0));
         const leaf = [at, under].find((b) => b && b.name.includes("leaves"));
         if (leaf && bot.entity.position.distanceTo(leaf.position) < 5) {
-          await Promise.race([
-            bot.dig(leaf),
-            new Promise<void>((_, rej) =>
-              setTimeout(() => {
-                try {
-                  bot.stopDigging();
-                } catch {
-                  /* not digging */
-                }
-                rej(new Error("leaf dig timeout"));
-              }, 5000),
-            ),
-          ]);
+          await digPickupLeaf(bot, leaf, signal);
+          if (signal?.aborted) return;
           tried.delete(drop.id); // it can fall now — retry on a later pass
           await new Promise((r) => setTimeout(r, 600)); // let it fall
         }
       } catch {
         /* leaf out of reach — leave the drop */
       }
+      if (signal?.aborted) return;
       logDrop(bot, drop, itemName, startGap, walkNote, countBefore);
       continue;
     }
+    if (signal?.aborted) return;
     logDrop(bot, drop, itemName, startGap, walkNote, countBefore);
   }
   const gained = bot.inventory.items().reduce((n, i) => n + i.count, 0) - slotsBefore;

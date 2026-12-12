@@ -1,0 +1,484 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import mcDataLoader from "minecraft-data";
+import type { Bot } from "mineflayer";
+import { Vec3 } from "vec3";
+
+import { executeAction } from "../bot/actions.js";
+import { BotBrain } from "../bot/brain.js";
+import type { BotMemoryStore, SkillAttempt } from "../bot/memory.js";
+import { collectNearbyDrops } from "../bot/navigation.js";
+import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
+import {
+  abortActiveSkill,
+  getActiveSkillName,
+  isSkillRunning,
+  registerBotMemory,
+  runSkill,
+  takeSkillOutcome,
+} from "./executor.js";
+import { clearGeneratedSkills, registerGeneratedSkill } from "./registry.js";
+import type { Skill } from "./types.js";
+
+const registry = mcDataLoader("1.21.4");
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createMockBot(overrides: Record<string, any> = {}) {
+  const attempts: SkillAttempt[] = [];
+  const items: Array<{ name: string; count: number }> = overrides.items ?? [];
+  let goalsCleared = 0;
+  let digsStopped = 0;
+
+  const bot = {
+    username: "TestBot",
+    version: "1.21.4",
+    registry,
+    health: 20,
+    food: 20,
+    game: { dimension: "minecraft:overworld" },
+    world: {},
+    entity: { position: new Vec3(0, 64, 0) },
+    entities: {},
+    inventory: {
+      items: () => items,
+      slots: [],
+    },
+    chat: () => {},
+    findBlock: () => null,
+    blockAt: () => ({ name: "air", boundingBox: "empty" }),
+    pathfinder: {
+      setMovements: () => {},
+      goto: () => Promise.resolve(),
+      setGoal: (goal: unknown) => {
+        if (goal === null) goalsCleared++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    dig: () => Promise.resolve(),
+    stopDigging: () => {
+      digsStopped++;
+    },
+    equip: () => Promise.resolve(),
+    craft: () => Promise.resolve(),
+    recipesFor: () => [],
+    ...overrides,
+  } as unknown as Bot;
+
+  const memStore = {
+    getDeaths: () => [],
+    getSkillHistory: () => attempts,
+    recordSkillAttempt: (skill: string, success: boolean, durationSeconds: number, notes: string) => {
+      attempts.push({
+        skill,
+        success,
+        durationSeconds,
+        notes,
+        timestamp: new Date().toISOString(),
+      });
+    },
+  } as unknown as BotMemoryStore;
+
+  registerBotMemory(bot, memStore);
+  return {
+    bot,
+    attempts,
+    items,
+    getGoalsCleared: () => goalsCleared,
+    getDigsStopped: () => digsStopped,
+  };
+}
+
+test("runSkill: tracks active slot and blocks concurrent runs while Phase 1 material gathering is in flight", async () => {
+  const walkStarted = deferred();
+  const finishWalk = deferred();
+  const { bot, items } = createMockBot({
+    findBlock: () => ({ name: "oak_log", position: new Vec3(4, 64, 0) }),
+    pathfinder: {
+      setMovements: () => {},
+      goto: () => {
+        walkStarted.resolve();
+        return finishWalk.promise;
+      },
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    dig: async () => {
+      items.push({ name: "oak_log", count: 1 });
+    },
+  });
+
+  let executeCalls = 0;
+  const skill: Skill = {
+    name: "phase1_slot_test",
+    description: "Tests Phase 1 slot ownership",
+    params: {},
+    estimateMaterials: () => ({ oak_log: 1 }),
+    execute: async () => {
+      executeCalls++;
+      return { success: true, message: "Built!" };
+    },
+  };
+
+  const running = runSkill(bot, skill, {});
+  await walkStarted.promise;
+
+  assert.equal(isSkillRunning(bot), true, "bot must report active skill during Phase 1 gathering");
+  assert.equal(getActiveSkillName(bot), "phase1_slot_test");
+
+  const concurrent = await runSkill(bot, skill, {});
+  assert.equal(concurrent, 'Already running skill "phase1_slot_test". Wait for it to finish.');
+
+  finishWalk.resolve();
+  const result = await running;
+  assert.equal(result, "Built!");
+  assert.equal(executeCalls, 1);
+  assert.equal(isSkillRunning(bot), false);
+  assert.equal(getActiveSkillName(bot), null);
+  assert.equal(takeSkillOutcome(bot, "phase1_slot_test"), true);
+});
+
+test("runSkill: abortActiveSkill during Phase 1 dig stops digging, skips Phase 2, and records false outcome", async () => {
+  const digStarted = deferred();
+  const neverEndingDig = deferred();
+  const { bot, getDigsStopped } = createMockBot({
+    findBlock: () => ({ name: "oak_log", position: new Vec3(2, 64, 0) }),
+    dig: () => {
+      digStarted.resolve();
+      return neverEndingDig.promise;
+    },
+  });
+
+  let phase2Ran = false;
+  const skill: Skill = {
+    name: "phase1_abort_test",
+    description: "Tests Phase 1 cancellation during block digging",
+    params: {},
+    estimateMaterials: () => ({ oak_log: 1 }),
+    execute: async () => {
+      phase2Ran = true;
+      return { success: true, message: "Should not run" };
+    },
+  };
+
+  const running = runSkill(bot, skill, {});
+  await digStarted.promise;
+  assert.equal(isSkillRunning(bot), true);
+
+  abortActiveSkill(bot);
+  const result = await running;
+
+  assert.equal(result, "Skill phase1_abort_test was interrupted.");
+  assert.equal(phase2Ran, false);
+  assert.equal(getDigsStopped(), 1);
+  assert.equal(isSkillRunning(bot), false);
+  assert.equal(takeSkillOutcome(bot, "phase1_abort_test"), false);
+});
+
+test("runSkill: hard watchdog enforces timeoutMs across Phase 1 material gathering", async () => {
+  const neverEndingDig = deferred();
+  const { bot, attempts, getGoalsCleared, getDigsStopped } = createMockBot({
+    findBlock: () => ({ name: "stone", position: new Vec3(2, 64, 0) }),
+    dig: () => neverEndingDig.promise,
+  });
+
+  let phase2Ran = false;
+  const skill: Skill = {
+    name: "phase1_timeout_test",
+    description: "Tests watchdog during Phase 1 hung dig",
+    params: {},
+    timeoutMs: 40,
+    estimateMaterials: () => ({ cobblestone: 1 }),
+    execute: async () => {
+      phase2Ran = true;
+      return { success: true, message: "Should not run" };
+    },
+  };
+
+  const result = await runSkill(bot, skill, {});
+  assert.match(result, /^phase1_timeout_test timed out after 0\.04s — aborted to free the bot\.$/);
+  assert.equal(phase2Ran, false);
+  assert.ok(getGoalsCleared() >= 1);
+  assert.ok(getDigsStopped() >= 1);
+  assert.equal(isSkillRunning(bot), false);
+  assert.equal(takeSkillOutcome(bot, "phase1_timeout_test"), false);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].success, false);
+});
+
+test("runSkill: Phase 1 failures and estimateMaterials crashes overwrite stale outcomes across auto-continue legs", async () => {
+  const { bot, attempts } = createMockBot({ findBlock: () => null });
+  let leg = 0;
+
+  registerGeneratedSkill({
+    name: "resumable_phase1_fail_test",
+    description: "Succeeds with resumable cue on leg 1, then fails Phase 1 on leg 2",
+    params: {},
+    estimateMaterials: (): Record<string, number> => (leg === 0 ? {} : { oak_log: 2 }),
+    execute: async () => {
+      leg++;
+      return {
+        success: true,
+        message: "Leg 1 banked — run resumable_phase1_fail_test again to continue.",
+      };
+    },
+  });
+
+  const crashingEstimateSkill: Skill = {
+    name: "estimate_crash_test",
+    description: "Throws inside estimateMaterials",
+    params: {},
+    estimateMaterials: () => {
+      throw new TypeError("bad params shape");
+    },
+    execute: async () => ({ success: true, message: "Unreachable" }),
+  };
+
+  try {
+    const resumedResult = await executeAction(bot, "resumable_phase1_fail_test", {});
+    assert.match(resumedResult, /^Skill resumable_phase1_fail_test failed: Can't find oak_log to mine nearby\.$/);
+    assert.equal(
+      takeSkillOutcome(bot, "resumable_phase1_fail_test"),
+      false,
+      "leg 2 Phase 1 failure must overwrite leg 1's unconsumed true outcome",
+    );
+
+    const crashResult = await runSkill(bot, crashingEstimateSkill, {});
+    assert.equal(crashResult, "Skill estimate_crash_test crashed: bad params shape");
+    assert.equal(takeSkillOutcome(bot, "estimate_crash_test"), false);
+    assert.equal(isSkillRunning(bot), false);
+    const crashAttempt = attempts.find((a) => a.skill === "estimate_crash_test");
+    assert.ok(crashAttempt);
+    assert.equal(crashAttempt.success, false);
+    assert.equal(crashAttempt.notes, "Crashed: bad params shape");
+  } finally {
+    clearGeneratedSkills();
+  }
+});
+
+test("BotBrain.executeActionUnlessPaused: concurrency rejection does not consume or report stale skill outcome", async () => {
+  const recorder = new EpisodeEventRecorder({
+    rootDir: mkdtempSync(path.join(tmpdir(), "executor-brain-events-")),
+    runId: "executor-brain-run",
+  });
+  setEpisodeEventRecorderForTests(recorder);
+
+  let outcomeReads = 0;
+  const brain: any = Object.create(BotBrain.prototype);
+  brain.bot = {
+    username: "Atlas",
+    health: 20,
+    food: 20,
+    entity: { position: new Vec3(0, 64, 0) },
+    game: { dimension: "minecraft:overworld" },
+    inventory: { items: () => [], slots: [] },
+    time: { timeOfDay: 1000 },
+    blockAt: () => ({ name: "air" }),
+  };
+  brain.roleConfig = { name: "Atlas", allowedActions: [], allowedSkills: ["build_house"] };
+  brain.log = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+  brain.paused = false;
+  brain.stopped = false;
+  brain.activeAction = "";
+  brain.navFailStreak = 0;
+  brain.interruptionGeneration = 0;
+  brain.interruptionHistory = [];
+  brain.actionExecutor = async () => 'Already running skill "build_house". Wait for it to finish.';
+  brain.skillOutcomeReader = () => {
+    outcomeReads++;
+    return true;
+  };
+
+  const result = await brain.executeActionUnlessPaused("invoke_skill", { skill: "build_house" });
+  assert.equal(result, 'Already running skill "build_house". Wait for it to finish.');
+  assert.equal(outcomeReads, 0, "concurrency rejection must not consume skillOutcomeReader");
+
+  const records = readFileSync(recorder.eventPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .map((event) => ({
+      event,
+      payload: JSON.parse(readFileSync(recorder.payloadPath(event.payloadRef), "utf8")),
+    }));
+  const execObs = records.find(({ payload }) => payload.stage === "execution_result")!;
+  const finished = records.find(({ event }) => event.kind === "action_finished")!;
+  assert.equal(execObs.payload.reportedSuccess, null);
+  assert.equal(finished.payload.outcome.status, "blocked");
+  assert.equal(finished.payload.outcome.reasonCode, "skill_already_running");
+});
+
+test("timed-out gathering cannot start a late drop walk during the next skill", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const mining = deferred();
+  const nextDone = deferred();
+  const goals: string[] = [];
+  const { bot } = createMockBot({
+    on: () => {},
+    removeListener: () => {},
+    inventory: { items: () => [], slots: [], emptySlotCount: () => 27 },
+    entities: { 1: { id: 1, name: "item", position: new Vec3(3, 64, 0) } },
+    findBlock: () => ({ name: "oak_log", position: new Vec3(2, 64, 0) }),
+    pathfinder: {
+      setMovements: () => {},
+      goto: async (goal: object) => {
+        goals.push(goal.constructor.name);
+      },
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    dig: async () => {
+      mining.resolve();
+    },
+  });
+  const gathering: Skill = {
+    name: "expire_during_drop_settle",
+    description: "Times out while the dropped item is falling",
+    params: {},
+    timeoutMs: 900,
+    estimateMaterials: () => ({ oak_log: 1 }),
+    execute: async () => ({ success: false, message: "unreachable" }),
+  };
+  const next: Skill = {
+    name: "next_skill_owns_bot",
+    description: "Keeps the next skill active for the handoff",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      await nextDone.promise;
+      return { success: true, message: "Done" };
+    },
+  };
+
+  const expired = runSkill(bot, gathering, {});
+  await mining.promise;
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  t.mock.timers.tick(400);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  t.mock.timers.tick(500);
+  assert.match(await expired, /timed out/);
+  const running = runSkill(bot, next, {});
+  t.mock.timers.tick(301);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  try {
+    assert.equal(getActiveSkillName(bot), next.name);
+    assert.deepEqual(goals, ["GoalNear"], "the previous skill must not dispatch a GoalBlock pickup walk");
+  } finally {
+    nextDone.resolve();
+    await running;
+  }
+});
+
+test("a canceled pickup walk does not start leaf recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const signal = new AbortController();
+  const walking = deferred();
+  const finishWalk = deferred();
+  let digs = 0;
+  const { bot } = createMockBot({
+    inventory: { items: () => [], slots: [], emptySlotCount: () => 27 },
+    entities: { 1: { id: 1, name: "item", position: new Vec3(3, 64, 0) } },
+    blockAt: () => ({ name: "oak_leaves", position: new Vec3(3, 64, 0) }),
+    dig: async () => {
+      digs++;
+    },
+  });
+  const collection = collectNearbyDrops(bot, 6, 5000, {
+    signal: signal.signal,
+    walk: () => {
+      walking.resolve();
+      return finishWalk.promise;
+    },
+  });
+  t.mock.timers.tick(800);
+  await walking.promise;
+  signal.abort();
+  finishWalk.reject(new Error("walk ended after another action took over"));
+  await collection;
+  assert.equal(digs, 0);
+});
+
+test("ordinary pickup keeps the walk and does not stop a later dig after successful leaf recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const signal = new AbortController();
+  const dug = deferred();
+  const { bot, getDigsStopped } = createMockBot({
+    inventory: { items: () => [], slots: [], emptySlotCount: () => 27 },
+    entities: { 1: { id: 1, name: "item", position: new Vec3(3, 64, 0) } },
+    blockAt: () => ({ name: "oak_leaves", position: new Vec3(3, 64, 0) }),
+    dig: async () => {
+      delete bot.entities[1];
+      dug.resolve();
+    },
+  });
+  let walks = 0;
+  const collection = collectNearbyDrops(bot, 6, 5000, {
+    signal: signal.signal,
+    walk: async () => {
+      walks++;
+      throw new Error("simulated blocked pickup walk");
+    },
+  });
+  t.mock.timers.tick(800);
+  await dug.promise;
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  t.mock.timers.tick(600);
+  await collection;
+  t.mock.timers.tick(5100);
+  assert.equal(walks, 1);
+  assert.equal(getDigsStopped(), 0);
+});
+
+test("an equip finishing after the gathering timeout cannot place a crafting table", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const equipping = deferred();
+  const doneEquip = deferred();
+  let placements = 0;
+  const { bot } = createMockBot({
+    items: [
+      { name: "crafting_table", count: 1 },
+      { name: "oak_planks", count: 8 },
+    ],
+    equip: () => {
+      equipping.resolve();
+      return doneEquip.promise;
+    },
+    blockAt: ({ y }: Vec3) => ({ name: y === 63 ? "stone" : "air" }),
+    placeBlock: async () => {
+      placements++;
+    },
+  });
+  const expired = runSkill(
+    bot,
+    {
+      name: "expire_during_equip",
+      description: "Withhold table placement after an equip completing late",
+      params: {},
+      timeoutMs: 40,
+      estimateMaterials: () => ({ chest: 1 }),
+      execute: async () => ({ success: false, message: "unreachable" }),
+    },
+    {},
+  );
+  await equipping.promise;
+  t.mock.timers.tick(40);
+  assert.match(await expired, /timed out/);
+  doneEquip.resolve();
+  // Give the old coroutine a turn, including any dynamic import of vec3.
+  await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+  assert.equal(placements, 0);
+});
