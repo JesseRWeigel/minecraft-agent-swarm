@@ -12,6 +12,12 @@ test("handoff advice agrees with withdraw_stash on concrete chest items", async 
     { requested: "oak_log", stored: "birch_log", matches: true },
     { requested: "cod", stored: "cod_bucket", matches: false },
     { requested: "potato", stored: "poisonous_potato", matches: false },
+    { requested: "chest", stored: "iron_chestplate", matches: false },
+    { requested: "bow", stored: "bowl", matches: false },
+    { requested: "diamond", stored: "diamond_sword", matches: false },
+    { requested: "leather", stored: "leather_boots", matches: false },
+    { requested: "stick", stored: "carrot_on_a_stick", matches: false },
+    { requested: "dark_oak_logs", stored: "oak_log", matches: true },
   ];
 
   for (const { requested, stored, matches } of cases) {
