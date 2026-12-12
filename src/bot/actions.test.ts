@@ -193,3 +193,173 @@ test("executeAction: catches thrown errors gracefully", async () => {
   const result = await executeAction(bot, "mine_block", { blockType: "stone" });
   assert.ok(result.includes("Action failed") || result.includes("Chunk not loaded"), `Got: ${result}`);
 });
+
+// ── Direct vs. wrapped registered-skill lifecycle parity ────────────────────
+
+import { registerBotMemory } from "./memory-registry.js";
+import type { BotMemoryStore } from "./memory.js";
+import { takeSkillOutcome } from "../skills/executor.js";
+import { clearGeneratedSkills, registerGeneratedSkill, skillRegistry } from "../skills/registry.js";
+
+const sharedSkillHistory: Array<{
+  skill: string;
+  success: boolean;
+  durationSeconds: number;
+  notes: string;
+  timestamp: string;
+}> = [
+  ...Array.from({ length: 8 }, () => ({
+    skill: "retired_direct_test",
+    success: false,
+    durationSeconds: 2,
+    notes: "Crashed: null reference",
+    timestamp: "2026-08-16T00:00:00.000Z",
+  })),
+  ...Array.from({ length: 8 }, () => ({
+    skill: "retired_wrapped_test",
+    success: false,
+    durationSeconds: 2,
+    notes: "Crashed: null reference",
+    timestamp: "2026-08-16T00:00:00.000Z",
+  })),
+];
+
+const sharedTestMemoryStore = {
+  getSkillHistory: () => sharedSkillHistory,
+  recordSkillAttempt: (skill: string, success: boolean, durationSeconds: number, notes = "") => {
+    sharedSkillHistory.push({
+      skill,
+      success,
+      durationSeconds,
+      notes,
+      timestamp: new Date().toISOString(),
+    });
+  },
+} as unknown as BotMemoryStore;
+
+function mockBotWithMemory() {
+  const bot = mockBot();
+  registerBotMemory(bot, sharedTestMemoryStore);
+  return bot;
+}
+
+test("executeAction: direct registered skill invocation enforces retirement after first-block parole", async () => {
+  const bot = mockBotWithMemory();
+  let directCalls = 0;
+  let wrappedCalls = 0;
+
+  registerGeneratedSkill({
+    name: "retired_direct_test",
+    description: "Chronically broken test skill",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      directCalls++;
+      return { success: false, message: "Crashed: still broken" };
+    },
+  });
+  registerGeneratedSkill({
+    name: "retired_wrapped_test",
+    description: "Chronically broken wrapped test skill",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      wrappedCalls++;
+      return { success: false, message: "Crashed: still broken" };
+    },
+  });
+
+  try {
+    const firstDirect = await executeAction(bot, "retired_direct_test", {});
+    assert.equal(directCalls, 1, "first blocked direct invocation is paroled");
+    assert.equal(firstDirect, "Crashed: still broken");
+
+    const secondDirect = await executeAction(bot, "retired_direct_test", {});
+    assert.equal(directCalls, 1, "subsequent direct invocation is refused while retired");
+    assert.match(secondDirect, /Skill 'retired_direct_test' is RETIRED \(0\/9 success rate/);
+
+    const firstWrapped = await executeAction(bot, "invoke_skill", { skill: "retired_wrapped_test" });
+    assert.equal(wrappedCalls, 1, "invoke_skill consumes only one parole check on first block");
+    assert.equal(firstWrapped, "Crashed: still broken");
+
+    const secondWrapped = await executeAction(bot, "invoke_skill", { skill: "retired_wrapped_test" });
+    assert.equal(wrappedCalls, 1, "subsequent invoke_skill call is refused while retired");
+    assert.match(secondWrapped, /Skill 'retired_wrapped_test' is RETIRED \(0\/9 success rate/);
+  } finally {
+    clearGeneratedSkills();
+  }
+});
+
+test("executeAction: direct registered skill invocation honors resumable auto-continuation", async () => {
+  const bot = mockBotWithMemory();
+  let trekCalls = 0;
+  registerGeneratedSkill({
+    name: "resumable_direct_test",
+    description: "Resumable multi-leg skill",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      trekCalls++;
+      if (trekCalls < 3) {
+        return {
+          success: false,
+          message: `Closed leg ${trekCalls} — run resumable_direct_test again to continue.`,
+        };
+      }
+      return { success: true, message: "Target reached!" };
+    },
+  });
+
+  const originalPortal = skillRegistry.get("build_nether_portal");
+  let portalCalls = 0;
+  skillRegistry.set("build_nether_portal", {
+    name: "build_nether_portal",
+    description: "Stub portal skill for continuation budget test",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      portalCalls++;
+      if (portalCalls < 6) {
+        return {
+          success: false,
+          message: 'Out of run time — invoke_skill {"skill":"build_nether_portal"} again to continue from here.',
+        };
+      }
+      return { success: true, message: "Portal lit!" };
+    },
+  });
+
+  let crashCalls = 0;
+  registerGeneratedSkill({
+    name: "crashed_resume_test",
+    description: "Crashed skill whose error text mentions continuation",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      crashCalls++;
+      return {
+        success: false,
+        message: "crashed_resume_test failed: TypeError: retry to continue is not a function",
+      };
+    },
+  });
+
+  try {
+    const trekResult = await executeAction(bot, "resumable_direct_test", {});
+    assert.equal(trekCalls, 3);
+    assert.equal(trekResult, "Target reached!");
+    assert.equal(takeSkillOutcome(bot, "resumable_direct_test"), true);
+
+    const portalResult = await executeAction(bot, "build_nether_portal", {});
+    assert.equal(portalCalls, 6, "build_nether_portal gets its extended continuation budget on direct dispatch");
+    assert.equal(portalResult, "Portal lit!");
+    assert.equal(takeSkillOutcome(bot, "build_nether_portal"), true);
+
+    const crashResult = await executeAction(bot, "crashed_resume_test", {});
+    assert.equal(crashCalls, 1, "a crashed skill must not auto-continue on exception text");
+    assert.match(crashResult, /crashed_resume_test failed:/);
+  } finally {
+    if (originalPortal) skillRegistry.set("build_nether_portal", originalPortal);
+    clearGeneratedSkills();
+  }
+});
