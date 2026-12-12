@@ -15,7 +15,7 @@
 import { chat, ProviderCallError, type ChatResponse, type ProviderResponseMetadata } from "./provider.js";
 import { appendEpisodeEvent, currentEpisodeId } from "../data/episode-events.js";
 import { config } from "../config.js";
-import { getSkillPromptLines } from "../skills/registry.js";
+import { getSkillPromptLines, skillRegistry } from "../skills/registry.js";
 import { getDynamicSkillNames } from "../skills/dynamic-loader.js";
 import { getSeasonGoal } from "../bot/memory.js";
 import {
@@ -239,28 +239,32 @@ function parseDecision(
     }
   }
 
-  // look_around / scan / scan_for_trees / observe / survey → explore
-  // (the 8B invents a new observation verb every cycle; alias the family)
-  if (/^(look|scan|observe|survey|search_for|check_surroundings)/.test(action)) {
-    action = "explore";
-  }
+  // Keep registered skills (such as mine_frontier, craft_gear, craft_bucket,
+  // craft_flint_and_steel, or approved generated skills) intact rather than
+  // rewriting them into direct actions via prefix heuristics.
+  if (!skillRegistry.has(action)) {
+    // look_around / scan / scan_for_trees / observe / survey → explore
+    // (the 8B invents a new observation verb every cycle; alias the family)
+    if (/^(look|scan|observe|survey|search_for|check_surroundings)/.test(action)) {
+      action = "explore";
+    }
 
-  // mine_BLOCKTYPE → mine_block
-  if (action !== "mine_block" && /^mine_\w+$/.test(action)) {
-    params.blockType = params.blockType || action.slice(5);
-    action = "mine_block";
-  }
+    // mine_BLOCKTYPE → mine_block
+    if (action !== "mine_block" && /^mine_\w+$/.test(action)) {
+      params.blockType = params.blockType || action.slice(5);
+      action = "mine_block";
+    }
 
-  // craft_ITEM → craft {item} (e.g. craft_furnace, craft_crafting_table).
-  // Exclude craft_gear, which is a real skill handled by the registry.
-  if (/^craft_\w+$/.test(action) && action !== "craft_gear") {
-    params.item = params.item || action.slice(6);
-    action = "craft";
-  }
+    // craft_ITEM → craft {item} (e.g. craft_furnace, craft_crafting_table).
+    if (/^craft_\w+$/.test(action)) {
+      params.item = params.item || action.slice(6);
+      action = "craft";
+    }
 
-  // manuallyBuild* / buildAShelter* → build_house
-  if (/^manually(build|construct)|^build.*(shelter|hut)|^construct.*(shelter|house)/i.test(action)) {
-    action = "build_house";
+    // manuallyBuild* / buildAShelter* → build_house
+    if (/^manually(build|construct)|^build.*(shelter|hut)|^construct.*(shelter|house)/i.test(action)) {
+      action = "build_house";
+    }
   }
 
   // Repair: invoke_skill with "skill" at top level

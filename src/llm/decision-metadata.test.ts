@@ -4,9 +4,17 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
+import { clearGeneratedSkills, registerGeneratedSkill } from "../skills/registry.js";
 
 import { ProviderCallError, type ProviderResponseMetadata } from "./provider.js";
-import { fallbackDecision, parseProviderDecision, queryCritic, queryReactive, setChatClientForTests } from "./index.js";
+import {
+  fallbackDecision,
+  parseProviderDecision,
+  queryCritic,
+  queryReactive,
+  queryStrategic,
+  setChatClientForTests,
+} from "./index.js";
 
 setEpisodeEventRecorderForTests(
   new EpisodeEventRecorder({ rootDir: mkdtempSync(path.join(tmpdir(), "decision-events-")), runId: "decision-run" }),
@@ -104,4 +112,68 @@ test("unclosed <think> reasoning containing JSON never becomes a provider decisi
   assert.equal(leakedInField.action, "flee");
   assert.equal(leakedInField.metadata?.origin, "provider");
   setChatClientForTests(null);
+});
+
+test("registered skills are not rewritten by prefix heuristics while unregistered shorthands still normalize", async () => {
+  try {
+    for (const skill of ["mine_frontier", "craft_bucket", "craft_flint_and_steel", "craft_gear"]) {
+      const decision = parseProviderDecision(
+        JSON.stringify({ thought: "run registered skill", action: skill, params: {} }),
+        "Forge",
+        metadata,
+      );
+      assert.equal(decision.action, skill);
+      assert.deepEqual(decision.params, {});
+    }
+
+    setChatClientForTests(async () => response('{"thought":"ferry east","action":"mine_frontier","params":{}}'));
+    const strategic = await queryStrategic("pos 286,70,-314", [], "", {
+      name: "Forge",
+      personality: "miner",
+      allowedSkills: ["mine_frontier"],
+    });
+    assert.equal(strategic.action, "mine_frontier");
+    assert.deepEqual(strategic.params, {});
+
+    registerGeneratedSkill({
+      name: "scan_ridge",
+      description: "Approved generated ridge skill",
+      params: {},
+      estimateMaterials: () => ({}),
+      execute: async () => ({ success: true, message: "ok" }),
+    });
+    const generated = parseProviderDecision(
+      '{"thought":"use approved generated skill","action":"scan_ridge","params":{}}',
+      "Atlas",
+      metadata,
+    );
+    assert.equal(generated.action, "scan_ridge");
+    assert.deepEqual(generated.params, {});
+
+    const mineShorthand = parseProviderDecision(
+      '{"thought":"mine iron","action":"mine_iron_ore","params":{}}',
+      "Forge",
+      metadata,
+    );
+    assert.equal(mineShorthand.action, "mine_block");
+    assert.deepEqual(mineShorthand.params, { blockType: "iron_ore" });
+
+    const craftShorthand = parseProviderDecision(
+      '{"thought":"make furnace","action":"craft_furnace","params":{}}',
+      "Forge",
+      metadata,
+    );
+    assert.equal(craftShorthand.action, "craft");
+    assert.deepEqual(craftShorthand.params, { item: "furnace" });
+
+    const observeShorthand = parseProviderDecision(
+      '{"thought":"look around","action":"look_around","params":{}}',
+      "Atlas",
+      metadata,
+    );
+    assert.equal(observeShorthand.action, "explore");
+  } finally {
+    clearGeneratedSkills();
+    setChatClientForTests(null);
+  }
 });
