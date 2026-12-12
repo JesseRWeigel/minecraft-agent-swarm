@@ -61,10 +61,17 @@ export const stripMineSkill: Skill = {
         const nearHome = Math.hypot(bot.entity.position.x - SP0.x, bot.entity.position.z - SP0.z) < 60;
         if (nearHome) {
           for (const want of ["diamond_pickaxe", "iron_pickaxe", "stone_pickaxe", "wooden_pickaxe"]) {
-            await Promise.race([
-              withdrawStash(bot, SP0, want, 1),
-              new Promise<void>((resolve) => setTimeout(resolve, 45_000)),
-            ]).catch(() => {});
+            let withdrawTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                withdrawStash(bot, SP0, want, 1),
+                new Promise<void>((resolve) => {
+                  withdrawTimer = setTimeout(resolve, 45_000);
+                }),
+              ]).catch(() => {});
+            } finally {
+              if (withdrawTimer) clearTimeout(withdrawTimer);
+            }
             pickaxe = bot.inventory.items().find((i) => i.name.endsWith("_pickaxe"));
             if (pickaxe) break;
           }
@@ -97,8 +104,19 @@ export const stripMineSkill: Skill = {
     // mob interruptions — and a blocking await is immune to the boundary
     // clocks. The raced-out operation finishes as a short-lived zombie; the
     // nav generation counter keeps its walks from contesting the trip.
-    const raced = async <T>(p: Promise<T>, ms: number, label: string): Promise<T | string> =>
-      Promise.race([p, new Promise<string>((r) => setTimeout(() => r(`${label} timed out after ${ms / 1000}s`), ms))]);
+    const raced = async <T>(p: Promise<T>, ms: number, label: string): Promise<T | string> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<string>((r) => {
+            timer = setTimeout(() => r(`${label} timed out after ${ms / 1000}s`), ms);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
 
     let mined = 0;
     let oreChases = 0;
@@ -440,16 +458,19 @@ export const stripMineSkill: Skill = {
       digMoves.canDig = true;
       digMoves.allow1by1towers = true;
       bot.pathfinder.setMovements(digMoves);
+      let descendTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
           bot.pathfinder.goto(new goals.GoalY(targetY)),
-          new Promise<void>((_, rej) =>
-            setTimeout(() => {
+          new Promise<void>((_, rej) => {
+            descendTimer = setTimeout(() => {
               bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
               rej(new Error("descend timeout"));
-            }, 60000),
-          ),
-        ]);
+            }, 60000);
+          }),
+        ]).finally(() => {
+          if (descendTimer) clearTimeout(descendTimer);
+        });
       } catch {
         // The pathfinder could not route a dig path out of this terrain. That
         // is the common case, not the rare one: 12 of 14 runs stalled within a
@@ -508,13 +529,18 @@ export const stripMineSkill: Skill = {
         }
         if (dx !== 0 || dz !== 0) {
           const p0 = bot.entity.position.floored();
+          let shiftTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
               bot.pathfinder.goto(new goals.GoalNear(p0.x + dx, p0.y, p0.z + dz, 2)),
-              new Promise<void>((_, rej) => setTimeout(() => rej(new Error("shift timeout")), 12_000)),
+              new Promise<void>((_, rej) => {
+                shiftTimer = setTimeout(() => rej(new Error("shift timeout")), 12_000);
+              }),
             ]);
           } catch {
             bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+          } finally {
+            if (shiftTimer) clearTimeout(shiftTimer);
           }
         }
         const fallback = await digDownTo(bot, targetY);
@@ -684,14 +710,19 @@ export const stripMineSkill: Skill = {
           const blk = bot.blockAt(op);
           if (!blk || !blk.name.endsWith("_ore")) continue;
           oreChases++;
+          let chaseTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
               bot.pathfinder.goto(new goals.GoalNear(op.x, op.y, op.z, 2)),
-              new Promise<void>((_, rej) => setTimeout(() => rej(new Error("chase timeout")), 12_000)),
+              new Promise<void>((_, rej) => {
+                chaseTimer = setTimeout(() => rej(new Error("chase timeout")), 12_000);
+              }),
             ]);
           } catch {
             bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
             continue;
+          } finally {
+            if (chaseTimer) clearTimeout(chaseTimer);
           }
           await equipBestPickaxe(bot);
           try {
@@ -951,19 +982,24 @@ function canHarvest(bot: Bot, name: string): boolean {
  * Fail fast (12s) and move on instead.
  */
 async function digSafe(bot: Bot, b: import("prismarine-block").Block): Promise<void> {
-  await Promise.race([
-    bot.dig(b),
-    new Promise<void>((_, rej) =>
-      setTimeout(() => {
-        try {
-          bot.stopDigging();
-        } catch {
-          /* not digging */
-        }
-        rej(new Error("dig timeout"));
-      }, 12000),
-    ),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      bot.dig(b),
+      new Promise<void>((_, rej) => {
+        timer = setTimeout(() => {
+          try {
+            bot.stopDigging();
+          } catch {
+            /* not digging */
+          }
+          rej(new Error("dig timeout"));
+        }, 12000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**

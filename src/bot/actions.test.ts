@@ -225,6 +225,7 @@ const sharedSkillHistory: Array<{
 ];
 
 const sharedTestMemoryStore = {
+  getDeaths: () => [],
   getSkillHistory: () => sharedSkillHistory,
   recordSkillAttempt: (skill: string, success: boolean, durationSeconds: number, notes = "") => {
     sharedSkillHistory.push({
@@ -362,4 +363,197 @@ test("executeAction: direct registered skill invocation honors resumable auto-co
     if (originalPortal) skillRegistry.set("build_nether_portal", originalPortal);
     clearGeneratedSkills();
   }
+});
+
+// ── Settled Promise.race timer cleanup in mine_block & place_block ──────────
+
+import mcDataLoader from "minecraft-data";
+import { Vec3 } from "vec3";
+
+const mcRegistry = mcDataLoader("1.21.4");
+
+function installFakeTimeouts() {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let nowMs = 0;
+  let nextId = 1;
+  const scheduled = new Map<number, { dueMs: number; callback: () => void }>();
+
+  globalThis.setTimeout = ((callback: (...args: any[]) => void, delay?: number, ...args: any[]) => {
+    const id = nextId++;
+    scheduled.set(id, {
+      dueMs: nowMs + Math.max(0, Number(delay) || 0),
+      callback: () => callback(...args),
+    });
+    return { id, unref: () => ({ id }) } as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+
+  globalThis.clearTimeout = ((handle?: any) => {
+    const id = typeof handle === "number" ? handle : handle?.id;
+    if (typeof id === "number") scheduled.delete(id);
+  }) as typeof clearTimeout;
+
+  const tick = (ms: number) => {
+    const target = nowMs + ms;
+    for (;;) {
+      let earliestId: number | null = null;
+      let earliestDue = Infinity;
+      for (const [id, entry] of scheduled) {
+        if (entry.dueMs <= target && entry.dueMs < earliestDue) {
+          earliestDue = entry.dueMs;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const entry = scheduled.get(earliestId)!;
+      scheduled.delete(earliestId);
+      nowMs = entry.dueMs;
+      entry.callback();
+    }
+    nowMs = target;
+  };
+
+  return {
+    pendingCount: () => scheduled.size,
+    tick,
+    drainUntil: async <T>(promise: Promise<T>, maxMs = 120_000, stepMs = 250): Promise<T> => {
+      let settled = false;
+      promise.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      let elapsed = 0;
+      while (!settled && elapsed < maxMs) {
+        await new Promise<void>((r) => realSetTimeout(r, 0));
+        if (settled) break;
+        tick(stepMs);
+        elapsed += stepMs;
+      }
+      return await promise;
+    },
+    flushAsync: () => new Promise<void>((r) => realSetTimeout(r, 0)),
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      scheduled.clear();
+    },
+  };
+}
+
+test("executeAction: mine_block clears settled digSafe timers so earlier vein blocks do not stop later digs", async () => {
+  const clock = installFakeTimeouts();
+  try {
+    const firstPos = new Vec3(2, 64, 0);
+    const secondPos = new Vec3(3, 64, 0);
+    const blocks = new Map<string, any>([
+      [firstPos.toString(), { name: "iron_ore", position: firstPos }],
+      [secondPos.toString(), { name: "iron_ore", position: secondPos }],
+    ]);
+
+    let activeDigReject: ((err: Error) => void) | null = null;
+    let stopDiggingCalls = 0;
+
+    const bot = mockBot({
+      version: "1.21.4",
+      registry: mcRegistry,
+      entity: { position: new Vec3(0, 64, 0), isInWater: false, onGround: true },
+      items: [{ name: "iron_pickaxe", count: 1 }],
+      findBlock: () => blocks.get(firstPos.toString()) ?? null,
+      blockAt: (p: Vec3) => blocks.get(p.toString()) ?? { name: "air", position: p },
+      digTime: (block: any) => (block.position.equals(secondPos) ? 12_000 : 500),
+      stopDigging: () => {
+        stopDiggingCalls++;
+        if (activeDigReject) {
+          const rej = activeDigReject;
+          activeDigReject = null;
+          rej(new Error("Digging aborted"));
+        }
+      },
+      dig: (block: any) => {
+        if (block.position.equals(firstPos)) {
+          blocks.delete(firstPos.toString());
+          return Promise.resolve();
+        }
+        // Second vein block takes 14s (within its 20s digSafe budget, but past
+        // the first block's 12s digSafe deadline).
+        return new Promise<void>((resolve, reject) => {
+          activeDigReject = reject;
+          setTimeout(() => {
+            activeDigReject = null;
+            blocks.delete(secondPos.toString());
+            resolve();
+          }, 14_000);
+        });
+      },
+    });
+
+    const result = await clock.drainUntil(executeAction(bot, "mine_block", { blockType: "iron_ore" }), 30_000);
+
+    assert.equal(stopDiggingCalls, 0, "settled first-block digSafe timer must not fire stopDigging into second block");
+    assert.equal(result, "Mined 2x iron_ore (vein).");
+    assert.equal(clock.pendingCount(), 0, "no timeout handles should remain after mine_block settles");
+
+    // Simulate disconnect after action completes; no lingering digSafe timer may access bot.entity.
+    bot.entity = undefined;
+    clock.tick(60_000);
+  } finally {
+    clock.restore();
+  }
+});
+
+test("executeAction: mine_block digSafe timeout handles missing bot.entity without throwing synchronously", async () => {
+  const clock = installFakeTimeouts();
+  try {
+    const targetPos = new Vec3(1, 64, 0);
+    const block = { name: "cobblestone", position: targetPos };
+    const bot = mockBot({
+      version: "1.21.4",
+      registry: mcRegistry,
+      entity: { position: new Vec3(0, 64, 0), isInWater: false, onGround: true },
+      items: [{ name: "stone_pickaxe", count: 1 }],
+      findBlock: () => block,
+      blockAt: (p: Vec3) => (p.equals(targetPos) ? block : { name: "air", position: p }),
+      digTime: () => 500,
+      stopDigging: () => {},
+      dig: () => new Promise<void>(() => {}),
+    });
+
+    const actionPromise = executeAction(bot, "mine_block", { blockType: "cobblestone" });
+    await clock.flushAsync();
+    await clock.flushAsync();
+
+    // Bot disconnects mid-dig before the 12.75s digSafe timer fires.
+    bot.entity = undefined;
+    const result = await clock.drainUntil(actionPromise, 20_000);
+
+    assert.match(result, /dig timeout \(cobblestone/);
+    assert.equal(clock.pendingCount(), 0);
+  } finally {
+    clock.restore();
+  }
+});
+
+test("executeAction: place_block leaves no tryPlace timeout timer behind after settling", async () => {
+  const origin = new Vec3(0, 64, 0);
+  const bot = mockBot({
+    version: "1.21.4",
+    registry: mcRegistry,
+    entity: { position: origin },
+    items: [{ name: "cobblestone", count: 4 }],
+    blockAt: (p: Vec3) => (p.y < 64 ? { name: "stone", position: p } : { name: "air", position: p }),
+    lookAt: () => Promise.resolve(),
+    placeBlock: () => Promise.resolve(),
+  });
+
+  const activeTimeouts = () => (process as any).getActiveResourcesInfo().filter((r: string) => r === "Timeout").length;
+  const before = activeTimeouts();
+  const result = await executeAction(bot, "place_block", { blockType: "cobblestone" });
+  const after = activeTimeouts();
+
+  assert.equal(result, "Placed cobblestone.");
+  assert.ok(after <= before, `place_block leaked ${after - before} timer(s)`);
 });
