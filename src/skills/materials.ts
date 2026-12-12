@@ -247,7 +247,11 @@ export async function gatherMaterials(
         // Walk over the drop — digging alone leaves the item on the ground
         await new Promise((r) => setTimeout(r, 400));
         if (signal.aborted) return { success: false, message: "Gathering interrupted." };
-        await collectNearbyDrops(bot, 6, 5000);
+        await collectNearbyDrops(bot, 6, 5000, {
+          signal,
+          walk: (goal) => safeGotoWithSignal(bot, goal, signal, 6000),
+        });
+        if (signal.aborted) return { success: false, message: "Gathering interrupted." };
         onProgress(`Mined ${item} (${countItem(bot, item)}/${needed[item]})`, gathered / totalNeeded);
       } catch {
         // Failed to reach or mine, try next block
@@ -348,6 +352,7 @@ async function craftItem(bot: Bot, itemName: string, count: number, signal: Abor
     const tableItem = bot.inventory.items().find((i) => i.name === "crafting_table");
     if (tableItem) {
       await bot.equip(tableItem, "hand");
+      if (signal.aborted) return false;
       const pos = bot.entity.position.floored();
       const below = bot.blockAt(pos.offset(1, -1, 0));
       if (below && below.name !== "air") {
@@ -355,6 +360,7 @@ async function craftItem(bot: Bot, itemName: string, count: number, signal: Abor
         if (aboveRef && aboveRef.name === "air") {
           try {
             const { Vec3 } = await import("vec3");
+            if (signal.aborted) return false;
             await bot.placeBlock(below, new Vec3(0, 1, 0));
           } catch {
             /* placement failed */

@@ -10,6 +10,7 @@ import { Vec3 } from "vec3";
 import { executeAction } from "../bot/actions.js";
 import { BotBrain } from "../bot/brain.js";
 import type { BotMemoryStore, SkillAttempt } from "../bot/memory.js";
+import { collectNearbyDrops } from "../bot/navigation.js";
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
 import {
   abortActiveSkill,
@@ -318,4 +319,166 @@ test("BotBrain.executeActionUnlessPaused: concurrency rejection does not consume
   assert.equal(execObs.payload.reportedSuccess, null);
   assert.equal(finished.payload.outcome.status, "blocked");
   assert.equal(finished.payload.outcome.reasonCode, "skill_already_running");
+});
+
+test("timed-out gathering cannot start a late drop walk during the next skill", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const mining = deferred();
+  const nextDone = deferred();
+  const goals: string[] = [];
+  const { bot } = createMockBot({
+    on: () => {},
+    removeListener: () => {},
+    inventory: { items: () => [], slots: [], emptySlotCount: () => 27 },
+    entities: { 1: { id: 1, name: "item", position: new Vec3(3, 64, 0) } },
+    findBlock: () => ({ name: "oak_log", position: new Vec3(2, 64, 0) }),
+    pathfinder: {
+      setMovements: () => {},
+      goto: async (goal: object) => {
+        goals.push(goal.constructor.name);
+      },
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    dig: async () => {
+      mining.resolve();
+    },
+  });
+  const gathering: Skill = {
+    name: "expire_during_drop_settle",
+    description: "Times out while the dropped item is falling",
+    params: {},
+    timeoutMs: 900,
+    estimateMaterials: () => ({ oak_log: 1 }),
+    execute: async () => ({ success: false, message: "unreachable" }),
+  };
+  const next: Skill = {
+    name: "next_skill_owns_bot",
+    description: "Keeps the next skill active for the handoff",
+    params: {},
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      await nextDone.promise;
+      return { success: true, message: "Done" };
+    },
+  };
+
+  const expired = runSkill(bot, gathering, {});
+  await mining.promise;
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  t.mock.timers.tick(400);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  t.mock.timers.tick(500);
+  assert.match(await expired, /timed out/);
+  const running = runSkill(bot, next, {});
+  t.mock.timers.tick(301);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  try {
+    assert.equal(getActiveSkillName(bot), next.name);
+    assert.deepEqual(goals, ["GoalNear"], "the previous skill must not dispatch a GoalBlock pickup walk");
+  } finally {
+    nextDone.resolve();
+    await running;
+  }
+});
+
+test("a canceled pickup walk does not start leaf recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const signal = new AbortController();
+  const walking = deferred();
+  const finishWalk = deferred();
+  let digs = 0;
+  const { bot } = createMockBot({
+    inventory: { items: () => [], slots: [], emptySlotCount: () => 27 },
+    entities: { 1: { id: 1, name: "item", position: new Vec3(3, 64, 0) } },
+    blockAt: () => ({ name: "oak_leaves", position: new Vec3(3, 64, 0) }),
+    dig: async () => {
+      digs++;
+    },
+  });
+  const collection = collectNearbyDrops(bot, 6, 5000, {
+    signal: signal.signal,
+    walk: () => {
+      walking.resolve();
+      return finishWalk.promise;
+    },
+  });
+  t.mock.timers.tick(800);
+  await walking.promise;
+  signal.abort();
+  finishWalk.reject(new Error("walk ended after another action took over"));
+  await collection;
+  assert.equal(digs, 0);
+});
+
+test("ordinary pickup keeps the walk and does not stop a later dig after successful leaf recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const signal = new AbortController();
+  const dug = deferred();
+  const { bot, getDigsStopped } = createMockBot({
+    inventory: { items: () => [], slots: [], emptySlotCount: () => 27 },
+    entities: { 1: { id: 1, name: "item", position: new Vec3(3, 64, 0) } },
+    blockAt: () => ({ name: "oak_leaves", position: new Vec3(3, 64, 0) }),
+    dig: async () => {
+      delete bot.entities[1];
+      dug.resolve();
+    },
+  });
+  let walks = 0;
+  const collection = collectNearbyDrops(bot, 6, 5000, {
+    signal: signal.signal,
+    walk: async () => {
+      walks++;
+      throw new Error("simulated blocked pickup walk");
+    },
+  });
+  t.mock.timers.tick(800);
+  await dug.promise;
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  t.mock.timers.tick(600);
+  await collection;
+  t.mock.timers.tick(5100);
+  assert.equal(walks, 1);
+  assert.equal(getDigsStopped(), 0);
+});
+
+test("an equip finishing after the gathering timeout cannot place a crafting table", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const equipping = deferred();
+  const doneEquip = deferred();
+  let placements = 0;
+  const { bot } = createMockBot({
+    items: [
+      { name: "crafting_table", count: 1 },
+      { name: "oak_planks", count: 8 },
+    ],
+    equip: () => {
+      equipping.resolve();
+      return doneEquip.promise;
+    },
+    blockAt: ({ y }: Vec3) => ({ name: y === 63 ? "stone" : "air" }),
+    placeBlock: async () => {
+      placements++;
+    },
+  });
+  const expired = runSkill(
+    bot,
+    {
+      name: "expire_during_equip",
+      description: "Withhold table placement after an equip completing late",
+      params: {},
+      timeoutMs: 40,
+      estimateMaterials: () => ({ chest: 1 }),
+      execute: async () => ({ success: false, message: "unreachable" }),
+    },
+    {},
+  );
+  await equipping.promise;
+  t.mock.timers.tick(40);
+  assert.match(await expired, /timed out/);
+  doneEquip.resolve();
+  // Give the old coroutine a turn, including any dynamic import of vec3.
+  await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+  assert.equal(placements, 0);
 });
