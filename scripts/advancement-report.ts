@@ -6,7 +6,8 @@
 // advancement completion to disk as the authority, and this reads those files
 // directly — the same ground truth the curriculum uses. Timestamps are the
 // earliest criterion time across the team; credit goes to every bot that has
-// the advancement, with the earliest earner(s) listed first.
+// the advancement, with the earliest earner(s) listed first. Totals cover
+// the tracked catalog, not custom or newer server-only advancements.
 //
 // Usage:
 //   npx tsx scripts/advancement-report.ts            # JSON to stdout
@@ -50,13 +51,14 @@ const entries = new Map<string, Entry>();
 for (const [bot, mine] of perBot) {
   for (const [id, when] of mine) {
     const node = getAdvancement(id);
+    if (!node) continue;
     const cur = entries.get(id);
     if (!cur) {
       entries.set(id, {
         id,
-        title: node?.title ?? id,
-        description: node?.description ?? "",
-        category: id.split("/")[0],
+        title: node.title,
+        description: node.description,
+        category: node.category,
         earnedAt: when,
         by: [bot],
       });
