@@ -1024,7 +1024,18 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
             // 3s, up from 1: interruption tug-of-wars produced retry storms
             // that each spawn a fresh A* context — the storm rate is what
             // stacked pathfinder allocations into the heap crashes.
-            setTimeout(attempt, 3000);
+            setTimeout(() => {
+              if (settled) return;
+              // A deliberate stop or a newer walk may take over during backoff.
+              // Finish only this walk; attempting again would reset the new goal.
+              if (getNavGeneration(bot) !== genAtStart) {
+                settled = true;
+                finishTimers();
+                reject(err);
+                return;
+              }
+              attempt();
+            }, 3000);
             return;
           }
           settled = true;

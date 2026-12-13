@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
 import {
+  bumpNavGeneration,
   DROWN_RESCUE_GRACE_MS,
   DROWN_RESCUE_MAX_MS,
   drownRescueActive,
@@ -599,5 +600,76 @@ test(
     void escapeWaterIfDrowning(w.asBot);
     assert.equal(await step, "rescue");
     assert.equal(w.bot.controlState.jump, true);
+  }),
+);
+
+test(
+  "a queued navigation retry cannot reset a newer walk",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    const old = track(safeGoto(w.asBot, goal(), 15_000));
+    assert.equal(w.calls.goto, 1);
+    // A transient external reset schedules a retry without taking ownership.
+    w.bot.pathfinder.setGoal(null);
+    await flush();
+    assert.equal(old.state, "pending");
+
+    const nextGoal = { ...goal(), x: 20 };
+    const next = safeGoto(w.asBot, nextGoal, 15_000);
+    void next.catch(() => {});
+    assert.equal(w.calls.goto, 2);
+    const resets = w.calls.setGoal;
+    await advance(3_000);
+    assert.equal(w.calls.setGoal, resets, "the stale retry must not touch the newer path");
+    assert.equal(w.calls.goto, 2);
+    assert.equal(w.bot.pathfinder.goal, nextGoal);
+    assert.equal(old.state, "rejected");
+    w.finishGoto();
+    await next;
+  }),
+);
+
+test(
+  "a deliberate stop during retry backoff leaves movement stopped",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    const old = track(safeGoto(w.asBot, goal(), 15_000));
+    w.bot.pathfinder.setGoal(null);
+    await flush();
+    assert.equal(old.state, "pending");
+
+    bumpNavGeneration(w.asBot);
+    w.bot.pathfinder.setGoal(null);
+    const resets = w.calls.setGoal;
+    await advance(3_000);
+    assert.equal(w.calls.setGoal, resets);
+    assert.equal(w.calls.goto, 1);
+    assert.equal(w.bot.pathfinder.goal, null);
+    assert.equal(old.state, "rejected");
+  }),
+);
+
+test(
+  "a transient interruption still retries when no newer owner takes over",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    const target = goal();
+    const walk = safeGoto(w.asBot, target, 15_000);
+    void walk.catch(() => {});
+    w.bot.pathfinder.setGoal(null);
+    await flush();
+    await advance(2_950);
+    assert.equal(w.calls.goto, 1);
+    await advance(50);
+    assert.equal(w.calls.goto, 2);
+    assert.equal(w.bot.pathfinder.goal, target);
+    w.finishGoto();
+    await walk;
   }),
 );
