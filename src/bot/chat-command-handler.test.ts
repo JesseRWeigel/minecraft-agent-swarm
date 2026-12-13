@@ -175,3 +175,82 @@ test("overlapping !come commands do not resume autonomy mid-walk and still resum
   assert.equal(state.calls.filter((c) => c === "resume").length, 1);
   assert.deepEqual(state.messages, ["Arrived near Bob."]);
 });
+
+test("latest !come restores pre-walk unpaused state even when it fails before an older deferred walk settles", async () => {
+  const state = setup();
+  let paused = false;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: paused ? "idle" : "mining", goal: "build" });
+
+  let settleAlice!: (err?: Error) => void;
+  state.context.goToPlayer = (username) => {
+    state.calls.push(`goto:${username}`);
+    if (username === "Alice") {
+      return new Promise<void>((resolve, reject) => {
+        settleAlice = (err) => (err ? reject(err) : resolve());
+      });
+    }
+    return Promise.reject(new Error("player not visible"));
+  };
+  // Deferred cancellation: stopMovement returns before Alice's walk promise settles.
+  state.context.stopMovement = () => {
+    state.calls.push("stop");
+  };
+
+  const aliceCome = executeChatCommand({ name: "come" }, "Alice", state.context);
+  const bobCome = executeChatCommand({ name: "come" }, "Bob", state.context);
+
+  // Bob's walk fails first while Alice's deferred cancellation is still pending.
+  await bobCome;
+  assert.equal(paused, true);
+  assert.deepEqual(state.messages, ["Could not reach Bob: player not visible"]);
+
+  // When Alice's superseded walk finally settles second, no walk remains active so autonomy resumes.
+  settleAlice(new Error("navigation cancelled"));
+  await aliceCome;
+
+  assert.equal(paused, false);
+  assert.equal(state.calls.filter((c) => c === "resume").length, 1);
+  assert.deepEqual(state.messages, ["Could not reach Bob: player not visible"]);
+});
+
+test("overlapping !come preserves pre-existing paused state when bot was already paused before first !come", async () => {
+  const state = setup();
+  let paused = true;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: "idle", goal: "build" });
+
+  let settleAlice!: (err?: Error) => void;
+  state.context.goToPlayer = (username) => {
+    if (username === "Alice") {
+      return new Promise<void>((resolve, reject) => {
+        settleAlice = (err) => (err ? reject(err) : resolve());
+      });
+    }
+    return Promise.reject(new Error("player not visible"));
+  };
+  state.context.stopMovement = () => {};
+
+  const aliceCome = executeChatCommand({ name: "come" }, "Alice", state.context);
+  const bobCome = executeChatCommand({ name: "come" }, "Bob", state.context);
+  await bobCome;
+  settleAlice(new Error("navigation cancelled"));
+  await aliceCome;
+
+  assert.equal(paused, true);
+  assert.ok(!state.calls.includes("resume"));
+});

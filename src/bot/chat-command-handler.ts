@@ -33,6 +33,7 @@ interface ComeLifecycleState {
   epoch: number;
   activeCount: number;
   resumeOnFinish: boolean;
+  pauseOwnedByCome: boolean;
 }
 
 const comeStates = new WeakMap<CommandBrain, ComeLifecycleState>();
@@ -40,7 +41,12 @@ const comeStates = new WeakMap<CommandBrain, ComeLifecycleState>();
 function getComeState(brain: CommandBrain): ComeLifecycleState {
   let state = comeStates.get(brain);
   if (!state) {
-    state = { epoch: 0, activeCount: 0, resumeOnFinish: false };
+    state = {
+      epoch: 0,
+      activeCount: 0,
+      resumeOnFinish: false,
+      pauseOwnedByCome: false,
+    };
     comeStates.set(brain, state);
   }
   return state;
@@ -84,9 +90,10 @@ export async function executeChatCommand(
     }
     case "come": {
       const comeState = getComeState(brain);
-      if (comeState.activeCount === 0) {
+      if (comeState.activeCount === 0 || !comeState.pauseOwnedByCome) {
         comeState.resumeOnFinish = !brain.getStatus().paused;
       }
+      comeState.pauseOwnedByCome = true;
       const myEpoch = ++comeState.epoch;
       comeState.activeCount += 1;
       brain.pause();
@@ -103,9 +110,12 @@ export async function executeChatCommand(
         }
       } finally {
         comeState.activeCount = Math.max(0, comeState.activeCount - 1);
-        if (comeState.epoch === myEpoch && comeState.activeCount === 0 && comeState.resumeOnFinish) {
-          comeState.resumeOnFinish = false;
-          brain.resume();
+        if (comeState.activeCount === 0 && comeState.pauseOwnedByCome) {
+          comeState.pauseOwnedByCome = false;
+          if (comeState.resumeOnFinish) {
+            comeState.resumeOnFinish = false;
+            brain.resume();
+          }
         }
       }
       return;
@@ -113,6 +123,7 @@ export async function executeChatCommand(
     case "stay": {
       const comeState = getComeState(brain);
       comeState.epoch += 1;
+      comeState.pauseOwnedByCome = false;
       comeState.resumeOnFinish = false;
       brain.pause();
       context.abortActiveSkill();
@@ -123,6 +134,7 @@ export async function executeChatCommand(
     case "resume": {
       const comeState = getComeState(brain);
       comeState.epoch += 1;
+      comeState.pauseOwnedByCome = false;
       comeState.resumeOnFinish = false;
       brain.resume();
       bot.chat("Autonomous behavior resumed.");
