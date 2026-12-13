@@ -10,7 +10,7 @@ import { TOTAL_ADVANCEMENTS } from "./advancement-tree.js";
 
 const reportScript = fileURLToPath(new URL("../../scripts/advancement-report.ts", import.meta.url));
 
-function reportFor(extra: Record<string, unknown>) {
+function reportFor(extra: Record<string, unknown>, teammateTimes: Record<string, string | null> = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "swarm-advancement-report-"));
   try {
     const progress = path.join(root, "server", "fixture-world", "advancements");
@@ -21,6 +21,12 @@ function reportFor(extra: Record<string, unknown>) {
       path.join(progress, offlineUUID("Atlas") + ".json"),
       JSON.stringify({ "minecraft:story/mine_stone": completion, ...extra }),
     );
+    for (const [bot, time] of Object.entries(teammateTimes)) {
+      writeFileSync(
+        path.join(progress, offlineUUID(bot) + ".json"),
+        JSON.stringify({ "minecraft:story/mine_stone": { done: true, criteria: time ? { test: time } : {} } }),
+      );
+    }
     const result = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), reportScript], {
       cwd: root,
       encoding: "utf8",
@@ -49,3 +55,18 @@ for (const id of ["minecraft:story/future_advancement", "minecraft:future/new_ro
     assert.deepEqual(report.entries[0].by, ["Atlas"]);
   });
 }
+
+test("advancement report orders everyone credited by completion time, with unknown times last", () => {
+  const report = reportFor(
+    {},
+    {
+      Flora: "2026-01-01 12:00:00 +0000",
+      Forge: "2026-01-01 14:00:00 +0300",
+      Mason: null,
+      Blade: "2026-01-01 10:00:00 +0000",
+    },
+  );
+  assert.equal(report.earned, 1);
+  assert.equal(report.entries[0].earnedAt, "2026-01-01 10:00:00 +0000");
+  assert.deepEqual(report.entries[0].by, ["Atlas", "Blade", "Forge", "Flora", "Mason"]);
+});
