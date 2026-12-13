@@ -99,3 +99,158 @@ test("goal commands update memory and request a fresh plan", async () => {
   assert.equal(state.getGoal(), undefined);
   assert.deepEqual(state.calls, ["set-goal", "replan", "clear-goal", "replan"]);
 });
+
+test("stay issued during an in-flight !come walk keeps the bot paused instead of resuming autonomy", async () => {
+  const state = setup();
+  let paused = false;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: paused ? "idle" : "mining", goal: "build" });
+
+  let finishWalk!: (err?: Error) => void;
+  state.context.goToPlayer = () =>
+    new Promise<void>((resolve, reject) => {
+      state.calls.push("goto:Owner");
+      finishWalk = (err) => (err ? reject(err) : resolve());
+    });
+  state.context.stopMovement = () => {
+    state.calls.push("stop");
+    if (finishWalk) finishWalk(new Error("navigation cancelled"));
+  };
+
+  const comePromise = executeChatCommand({ name: "come" }, "Owner", state.context);
+  await executeChatCommand({ name: "stay" }, "Owner", state.context);
+  await comePromise;
+
+  assert.equal(paused, true);
+  assert.ok(!state.calls.includes("resume"));
+  assert.deepEqual(state.messages, ["Paused. I will hold position until !resume."]);
+});
+
+test("overlapping !come commands do not resume autonomy mid-walk and still resume once the latest walk finishes", async () => {
+  const state = setup();
+  let paused = false;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: paused ? "idle" : "mining", goal: "build" });
+
+  const resolvers: Array<() => void> = [];
+  state.context.goToPlayer = (username) =>
+    new Promise<void>((resolve) => {
+      state.calls.push(`goto:${username}`);
+      resolvers.push(resolve);
+    });
+  state.context.stopMovement = () => {
+    state.calls.push("stop");
+    if (resolvers.length === 1) {
+      const first = resolvers.shift()!;
+      first();
+    }
+  };
+
+  const firstCome = executeChatCommand({ name: "come" }, "Alice", state.context);
+  const secondCome = executeChatCommand({ name: "come" }, "Bob", state.context);
+  await firstCome;
+
+  // Autonomy must remain paused while Bob's superseding !come walk is still in flight.
+  assert.equal(paused, true);
+  assert.ok(!state.calls.includes("resume"));
+
+  resolvers.shift()!();
+  await secondCome;
+
+  assert.equal(paused, false);
+  assert.equal(state.calls.filter((c) => c === "resume").length, 1);
+  assert.deepEqual(state.messages, ["Arrived near Bob."]);
+});
+
+test("latest !come restores pre-walk unpaused state even when it fails before an older deferred walk settles", async () => {
+  const state = setup();
+  let paused = false;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: paused ? "idle" : "mining", goal: "build" });
+
+  let settleAlice!: (err?: Error) => void;
+  state.context.goToPlayer = (username) => {
+    state.calls.push(`goto:${username}`);
+    if (username === "Alice") {
+      return new Promise<void>((resolve, reject) => {
+        settleAlice = (err) => (err ? reject(err) : resolve());
+      });
+    }
+    return Promise.reject(new Error("player not visible"));
+  };
+  // Deferred cancellation: stopMovement returns before Alice's walk promise settles.
+  state.context.stopMovement = () => {
+    state.calls.push("stop");
+  };
+
+  const aliceCome = executeChatCommand({ name: "come" }, "Alice", state.context);
+  const bobCome = executeChatCommand({ name: "come" }, "Bob", state.context);
+
+  // Bob's walk fails first while Alice's deferred cancellation is still pending.
+  await bobCome;
+  assert.equal(paused, true);
+  assert.deepEqual(state.messages, ["Could not reach Bob: player not visible"]);
+
+  // When Alice's superseded walk finally settles second, no walk remains active so autonomy resumes.
+  settleAlice(new Error("navigation cancelled"));
+  await aliceCome;
+
+  assert.equal(paused, false);
+  assert.equal(state.calls.filter((c) => c === "resume").length, 1);
+  assert.deepEqual(state.messages, ["Could not reach Bob: player not visible"]);
+});
+
+test("overlapping !come preserves pre-existing paused state when bot was already paused before first !come", async () => {
+  const state = setup();
+  let paused = true;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: "idle", goal: "build" });
+
+  let settleAlice!: (err?: Error) => void;
+  state.context.goToPlayer = (username) => {
+    if (username === "Alice") {
+      return new Promise<void>((resolve, reject) => {
+        settleAlice = (err) => (err ? reject(err) : resolve());
+      });
+    }
+    return Promise.reject(new Error("player not visible"));
+  };
+  state.context.stopMovement = () => {};
+
+  const aliceCome = executeChatCommand({ name: "come" }, "Alice", state.context);
+  const bobCome = executeChatCommand({ name: "come" }, "Bob", state.context);
+  await bobCome;
+  settleAlice(new Error("navigation cancelled"));
+  await aliceCome;
+
+  assert.equal(paused, true);
+  assert.ok(!state.calls.includes("resume"));
+});
