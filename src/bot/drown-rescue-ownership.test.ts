@@ -673,3 +673,170 @@ test(
     await walk;
   }),
 );
+
+test(
+  "an expired walk timeout cannot reset a newer walk that superseded its retry",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    const old = track(safeGoto(w.asBot, goal(), 1_500));
+    assert.equal(w.calls.goto, 1);
+    // Transient external reset queues a 3s retry while the 1.5s timeout is still running.
+    w.bot.pathfinder.setGoal(null);
+    await flush();
+    assert.equal(old.state, "pending");
+
+    const nextGoal = { ...goal(), x: 24 };
+    const next = safeGoto(w.asBot, nextGoal, 15_000);
+    void next.catch(() => {});
+    assert.equal(w.calls.goto, 2);
+    const resets = w.calls.setGoal;
+
+    await advance(1_600);
+    assert.equal(old.state, "rejected");
+    assert.equal(w.calls.setGoal, resets, "the superseded walk timeout must not clear the newer goal");
+    assert.equal(w.bot.pathfinder.goal, nextGoal);
+    w.finishGoto();
+    await next;
+  }),
+);
+
+test(
+  "a walk waiting out drown rescue yields when a newer walk takes over",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = true;
+    w.bot.oxygenLevel = 8;
+    const old = track(safeGoto(w.asBot, goal(), 15_000));
+    // Underwater at low air: walk defers on a 500ms retry without starting goto yet.
+    assert.equal(w.calls.goto, 0);
+
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    const nextGoal = { ...goal(), x: 30 };
+    const next = safeGoto(w.asBot, nextGoal, 15_000);
+    void next.catch(() => {});
+    assert.equal(w.calls.goto, 1);
+    const resets = w.calls.setGoal;
+
+    await advance(600);
+    assert.equal(w.calls.setGoal, resets, "the deferred drown-wait walk must not overwrite the newer walk");
+    assert.equal(w.calls.goto, 1);
+    assert.equal(w.bot.pathfinder.goal, nextGoal);
+    assert.equal(old.state, "rejected");
+    w.finishGoto();
+    await next;
+  }),
+);
+
+test(
+  "an active stall-hop stops pressing or releasing keys when movement changes hands",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    w.bot.blockAt = (v: Vec3) => {
+      const f = v.floored();
+      if (f.y < 61)
+        return { name: "stone", boundingBox: "block", shapes: [[0, 0, 0, 1, 1, 1]], getProperties: () => ({}) };
+      if (f.x === 0 && f.y === 61 && f.z === 0) {
+        return { name: "chest", boundingBox: "block", shapes: [[0, 0, 0, 1, 0.875, 1]], getProperties: () => ({}) };
+      }
+      return { name: "air", boundingBox: "empty", shapes: [], getProperties: () => ({}) };
+    };
+
+    const old = track(safeGoto(w.asBot, goal(), 15_000));
+    assert.equal(w.calls.goto, 1);
+    // Two 1s stall ticks on a chest trigger hopPending + 700ms jump/forward hold.
+    await advance(2_050);
+    assert.equal(w.bot.controlState.jump, true);
+    assert.equal(w.bot.controlState.forward, true);
+
+    const nextGoal = { ...goal(), x: 40 };
+    const next = safeGoto(w.asBot, nextGoal, 15_000);
+    void next.catch(() => {});
+    // Simulate the new owner holding forward without jump.
+    w.bot.controlState.forward = true;
+    w.bot.controlState.jump = false;
+    const resets = w.calls.setGoal;
+    const gotos = w.calls.goto;
+
+    await advance(1_300);
+    assert.equal(w.bot.controlState.forward, true, "stale hop completion must not release the new owner's forward key");
+    assert.equal(w.bot.controlState.jump, false, "stale hop interval must not re-press jump over the new owner");
+    assert.equal(w.calls.setGoal, resets, "stale post-hop retry must not reset the newer walk");
+    assert.equal(w.calls.goto, gotos);
+    assert.equal(w.bot.pathfinder.goal, nextGoal);
+    assert.equal(old.state, "rejected");
+    w.finishGoto();
+    await next;
+  }),
+);
+
+test(
+  "a timeout mid-hop stops the hop interval and releases keys cleanly",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    w.bot.blockAt = (v: Vec3) => {
+      const f = v.floored();
+      if (f.y < 61)
+        return { name: "stone", boundingBox: "block", shapes: [[0, 0, 0, 1, 1, 1]], getProperties: () => ({}) };
+      if (f.x === 0 && f.y === 61 && f.z === 0) {
+        return { name: "chest", boundingBox: "block", shapes: [[0, 0, 0, 1, 0.875, 1]], getProperties: () => ({}) };
+      }
+      return { name: "air", boundingBox: "empty", shapes: [], getProperties: () => ({}) };
+    };
+
+    const walk = track(safeGoto(w.asBot, goal(), 2_250));
+    await advance(2_050);
+    assert.equal(w.bot.controlState.jump, true);
+    await advance(300);
+    assert.equal(walk.state, "rejected");
+    await advance(200);
+    assert.equal(w.bot.controlState.jump, false, "timed-out walk must not keep pressing jump via leaked hop interval");
+    assert.equal(w.bot.controlState.forward, false);
+  }),
+);
+
+test(
+  "phantom recovery does not dig or press controls after its walk times out",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    w.bot.blockAt = () => ({ name: "dirt" });
+    w.bot.canDigBlock = () => true;
+    const target = { ...goal(), isEnd: () => false };
+    for (let i = 0; i < 2; i++) {
+      const warm = safeGoto(w.asBot, target, 15_000);
+      void warm.catch(() => {});
+      w.finishGoto();
+      await flush();
+      await advance(750);
+      await assert.rejects(warm, /No route/);
+    }
+    let digs = 0;
+    let finishDig!: () => void;
+    w.bot.dig = async () => {
+      digs++;
+      if (digs === 1) await new Promise<void>((resolve) => (finishDig = resolve));
+    };
+
+    const timedOut = track(safeGoto(w.asBot, target, 400));
+    w.finishGoto();
+    await flush();
+    assert.equal(digs, 1);
+    await advance(450);
+    assert.equal(timedOut.state, "rejected");
+    assert.match(String(timedOut.error), /timed out/);
+
+    finishDig();
+    await flush();
+    assert.equal(digs, 1, "timed-out recovery must not start another dig");
+    assert.equal(w.bot.controlState.forward, false);
+    assert.equal(w.bot.controlState.jump, false);
+  }),
+);

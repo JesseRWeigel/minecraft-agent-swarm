@@ -434,7 +434,7 @@ const phantomStreak = new WeakMap<Bot, { key: string; n: number }>();
 /** Dig the hand-diggable blocks around a wedged bot: the four neighbours at
  *  feet and head level, and the two blocks overhead. Leaves, saplings and
  *  bushes count too. Bounded to eight blocks; returns how many were cleared. */
-async function clearExit(bot: Bot): Promise<number> {
+async function clearExit(bot: Bot, canContinue: () => boolean): Promise<number> {
   const f = bot.entity.position.floored();
   const soft = (name: string) =>
     SOFT_BLOCKS.has(name) ||
@@ -455,7 +455,7 @@ async function clearExit(bot: Bot): Promise<number> {
   }
   let cleared = 0;
   for (const p of targets) {
-    if (cleared >= 8) break;
+    if (cleared >= 8 || !canContinue()) break;
     const b = bot.blockAt(p);
     if (!b || !soft(b.name) || !bot.canDigBlock(b)) continue;
     try {
@@ -623,6 +623,31 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
     bumpNavGeneration(bot);
     trackPaths(bot);
     const genAtStart = getNavGeneration(bot);
+    const stillCurrent = () => getNavGeneration(bot) === genAtStart;
+    const ownsMovement = () => stillCurrent() && !drownRescueActive(bot);
+    let hopHold: ReturnType<typeof setInterval> | null = null;
+    const auxTimers = new Set<ReturnType<typeof setTimeout>>();
+    const scheduleAux = (fn: () => void, ms: number) => {
+      const id = setTimeout(() => {
+        auxTimers.delete(id);
+        fn();
+      }, ms);
+      auxTimers.add(id);
+      return id;
+    };
+    const clearAuxTimers = (releaseHopKeys: boolean) => {
+      const hadHold = hopHold !== null;
+      if (hopHold !== null) {
+        clearInterval(hopHold);
+        hopHold = null;
+      }
+      for (const id of auxTimers) clearTimeout(id);
+      auxTimers.clear();
+      if (hadHold && releaseHopKeys && ownsMovement()) {
+        bot.setControlState("jump", false);
+        bot.setControlState("forward", false);
+      }
+    };
     let stallActive = stallStartDelayMs === 0;
     const STALL_CHECK_MS = 1000;
     const STALL_THRESHOLD = 5; // 5 checks of 1s = 5 seconds without progress
@@ -641,13 +666,14 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
       settled = true;
       clearInterval(stallCheck);
       if (stallDelayTimer) clearTimeout(stallDelayTimer);
-      console.log(navDiag(bot, goal, "timed out")); // before stop(): stop clears the keys
+      clearAuxTimers(true);
+      if (stillCurrent()) {
+        console.log(navDiag(bot, goal, "timed out")); // before stop(): stop clears the keys
+      }
       offPath();
-      // While the drown reflex owns the keys this walk has no goal in the
-      // pathfinder (the takeover cleared it and attempt() will not set one),
-      // so a reset here would only clear the rescue's jump, or its own retreat
-      // goal. The walk still times out.
-      if (!drownRescueActive(bot)) bot.pathfinder.setGoal(null);
+      // While the drown reflex or a newer navigation generation owns movement,
+      // resetting the pathfinder would cancel the active owner's goal or keys.
+      if (ownsMovement()) bot.pathfinder.setGoal(null);
       reject(new Error("Navigation timed out — goal may be unreachable."));
     };
     let timeout = setTimeout(onTimeout, timeoutMs);
@@ -669,7 +695,7 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
     const offPath = () => bot.removeListener("path_update" as any, onPath);
 
     const stallCheck = setInterval(() => {
-      if (!stallActive) return;
+      if (settled || !stallActive || !stillCurrent()) return;
       // A walk waiting out a drown rescue is not stalled, and its recovery
       // (setGoal(null), the nudge hop) would release the rescue's jump. The
       // stall count restarts once the rescue lets go; the timeout still runs.
@@ -835,11 +861,18 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
       clearTimeout(timeout);
       clearInterval(stallCheck);
       if (stallDelayTimer) clearTimeout(stallDelayTimer);
+      clearAuxTimers(false);
       offPath();
     };
     let rescueWaitLogged = false;
     const attempt = () => {
       if (settled) return; // outer timeout/stall fired during the retry delay
+      if (!stillCurrent()) {
+        settled = true;
+        finishTimers();
+        reject(new Error("Navigation superseded before it could continue."));
+        return;
+      }
       // Run 631: 377 of 437 jump releases during drown rescues came from the
       // pathfinder walking a path that a retry here (or a skill) had set
       // while the reflex held the keys. A walk does not start or restart
@@ -855,7 +888,7 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
           rescueWaitLogged = true;
           console.log(`[Nav] ${bot.username} walk waits for the drown rescue (air ${bot.oxygenLevel})`);
         }
-        setTimeout(attempt, 500); // attempt() returns at once if the walk settled meanwhile
+        scheduleAux(attempt, 500); // attempt() checks settled and generation before touching pathfinder
         return;
       }
       // pathfinder.stop() only raises a flag; the library acts on it at the
@@ -899,16 +932,31 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
             const streak = ph && ph.key === key ? ph.n + 1 : 1;
             phantomStreak.set(bot, { key, n: streak });
             const finish = () => {
-              bot.setControlState("jump", true);
-              bot.setControlState("forward", true);
-              setTimeout(() => {
-                bot.setControlState("jump", false);
-                bot.setControlState("forward", false);
+              if (settled) return;
+              if (!ownsMovement()) {
                 settled = true;
                 finishTimers();
                 reject(
                   new Error("No route from here — the pathfinder found no valid start (sealed in or inside a block)."),
                 );
+                return;
+              }
+              bot.setControlState("jump", true);
+              bot.setControlState("forward", true);
+              scheduleAux(() => {
+                if (ownsMovement()) {
+                  bot.setControlState("jump", false);
+                  bot.setControlState("forward", false);
+                }
+                if (!settled) {
+                  settled = true;
+                  finishTimers();
+                  reject(
+                    new Error(
+                      "No route from here — the pathfinder found no valid start (sealed in or inside a block).",
+                    ),
+                  );
+                }
               }, 700);
             };
             // Sixth phantom at the same spot with nothing soft to dig (Atlas,
@@ -920,17 +968,19 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
               console.log(
                 `[Nav] ${bot.username} stepping off toward the goal from ${here.floored()} (phantom streak ${streak})`,
               );
-              bot.setControlState("forward", true);
-              setTimeout(() => {
-                bot.setControlState("forward", false);
-                settled = true;
-                finishTimers();
-                reject(new Error("No route from here — stepped off the ledge toward the goal."));
+              if (ownsMovement()) bot.setControlState("forward", true);
+              scheduleAux(() => {
+                if (ownsMovement()) bot.setControlState("forward", false);
+                if (!settled) {
+                  settled = true;
+                  finishTimers();
+                  reject(new Error("No route from here — stepped off the ledge toward the goal."));
+                }
               }, 1_500);
               return;
             }
             if (streak >= 3 && streak % 3 === 0) {
-              clearExit(bot)
+              clearExit(bot, () => !settled && ownsMovement())
                 .then((n) => {
                   if (n > 0)
                     console.log(`[Nav] ${bot.username} cleared ${n} soft blocks around ${here.floored()} to get out`);
@@ -973,7 +1023,7 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
               console.log(
                 `[Nav] ${bot.username} hop toward ${aim ? aim.floored() : "facing"} skipped: lava, fire or a drop ahead`,
               );
-              setTimeout(attempt, 3000);
+              scheduleAux(attempt, 3000);
               return;
             }
             const inWater = (bot.blockAt(bot.entity.position)?.name ?? "") === "water";
@@ -983,14 +1033,30 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
               `[Nav] ${bot.username} hop from ${bot.entity.position.floored()} toward ${aim ? aim.floored() : "facing"}${inWater ? " (in water)" : ""}`,
             );
             const from = bot.entity.position.clone();
-            if (aim) bot.lookAt(aim, true).catch(() => {});
-            const hold = setInterval(() => {
+            if (aim && ownsMovement()) bot.lookAt(aim, true).catch(() => {});
+            const abortSupersededHop = () => {
+              if (!stillCurrent() && !settled) {
+                settled = true;
+                finishTimers();
+                reject(err);
+              }
+            };
+            hopHold = setInterval(() => {
+              if (settled || !ownsMovement()) {
+                if (hopHold !== null) {
+                  clearInterval(hopHold);
+                  hopHold = null;
+                }
+                abortSupersededHop();
+                return;
+              }
               bot.setControlState("jump", true);
               bot.setControlState("forward", true);
             }, 50);
             // Instrumented (third fix on this hop): what the body did mid-hop.
-            setTimeout(
+            scheduleAux(
               () => {
+                if (settled || !stillCurrent()) return;
                 const e = bot.entity;
                 console.log(
                   `[HopDebug] ${bot.username} mid-hop: yaw=${e.yaw.toFixed(2)} vel=${e.velocity.x.toFixed(2)},${e.velocity.y.toFixed(2)},${e.velocity.z.toFixed(2)} onGround=${e.onGround} ctrl=${Object.entries(
@@ -1005,16 +1071,26 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
               },
               Math.floor(holdMs / 2),
             );
-            setTimeout(() => {
-              clearInterval(hold);
-              bot.setControlState("jump", false);
-              bot.setControlState("forward", false);
+            scheduleAux(() => {
+              if (hopHold !== null) {
+                clearInterval(hopHold);
+                hopHold = null;
+              }
+              if (settled) return;
+              if (!stillCurrent()) {
+                abortSupersededHop();
+                return;
+              }
+              if (!drownRescueActive(bot)) {
+                bot.setControlState("jump", false);
+                bot.setControlState("forward", false);
+              }
               const moved = bot.entity.position.distanceTo(from);
               console.log(
                 `[HopDebug] ${bot.username} hop end: moved ${moved.toFixed(2)} to ${bot.entity.position.floored()}`,
               );
               lastPos = bot.entity.position.clone();
-              setTimeout(attempt, 400);
+              scheduleAux(attempt, 400);
             }, holdMs);
             return;
           }
@@ -1024,11 +1100,11 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
             // 3s, up from 1: interruption tug-of-wars produced retry storms
             // that each spawn a fresh A* context — the storm rate is what
             // stacked pathfinder allocations into the heap crashes.
-            setTimeout(() => {
+            scheduleAux(() => {
               if (settled) return;
               // A deliberate stop or a newer walk may take over during backoff.
               // Finish only this walk; attempting again would reset the new goal.
-              if (getNavGeneration(bot) !== genAtStart) {
+              if (!stillCurrent()) {
                 settled = true;
                 finishTimers();
                 reject(err);
