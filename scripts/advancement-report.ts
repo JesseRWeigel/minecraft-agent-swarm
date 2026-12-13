@@ -5,8 +5,8 @@
 // The one rule: nothing in this report is self-reported by a bot. Paper writes
 // advancement completion to disk as the authority, and this reads those files
 // directly — the same ground truth the curriculum uses. Timestamps are the
-// earliest criterion time across the team; credit goes to every bot that has
-// the advancement, with the earliest earner(s) listed first. Totals cover
+// earliest recorded criterion time across the team; credit goes to every bot that has
+// the advancement, ordered by recorded time (unknown last). Totals cover
 // the tracked catalog, not custom or newer server-only advancements.
 //
 // Usage:
@@ -23,12 +23,32 @@ interface Entry {
   title: string;
   description: string;
   category: string;
-  earnedAt: string; // ISO date of the earliest criterion across the team
+  earnedAt: string; // original server timestamp of the earliest criterion, or empty if unknown
   by: string[]; // bots holding it, earliest first
 }
 
+interface RecordedTime {
+  text: string;
+  ms: number;
+}
+
+function recordedTime(text: string): RecordedTime | undefined {
+  // Paper uses a space-delimited timestamp with a numeric UTC offset. Convert
+  // it for ordering only; keep the original spelling in the report.
+  const iso = text.replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([+-]\d{2})(\d{2})$/, "$1T$2$3:$4");
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(iso)) return;
+  const ms = Date.parse(iso);
+  if (Number.isFinite(ms)) return { text, ms };
+}
+
+function compareTimes(a?: RecordedTime, b?: RecordedTime): number {
+  if (!a) return b ? 1 : 0;
+  if (!b) return -1;
+  return a.ms - b.ms;
+}
+
 const lvl = levelName("server");
-const perBot = new Map<string, Map<string, string>>(); // bot -> id -> earliest time
+const holders = new Map<string, Array<{ bot: string; time?: RecordedTime }>>();
 
 for (const b of BOT_ROSTER.map((r) => r.name)) {
   const file = `server/${lvl}/advancements/${offlineUUID(b)}.json`;
@@ -37,42 +57,35 @@ for (const b of BOT_ROSTER.map((r) => r.name)) {
     string,
     { done?: boolean; criteria?: Record<string, string> }
   >;
-  const mine = new Map<string, string>();
   for (const [rawId, v] of Object.entries(data)) {
-    if (!rawId.startsWith("minecraft:") || rawId.includes("recipes/")) continue;
-    if (!v.done) continue;
-    const when = Object.values(v.criteria ?? {}).sort()[0] ?? "";
-    mine.set(rawId.replace("minecraft:", ""), when);
-  }
-  perBot.set(b, mine);
-}
-
-const entries = new Map<string, Entry>();
-for (const [bot, mine] of perBot) {
-  for (const [id, when] of mine) {
-    const node = getAdvancement(id);
-    if (!node) continue;
-    const cur = entries.get(id);
-    if (!cur) {
-      entries.set(id, {
-        id,
-        title: node.title,
-        description: node.description,
-        category: node.category,
-        earnedAt: when,
-        by: [bot],
-      });
-    } else {
-      cur.by.push(bot);
-      if (when < cur.earnedAt) {
-        cur.earnedAt = when;
-        cur.by = [bot, ...cur.by.filter((x) => x !== bot)];
-      }
+    if (!rawId.startsWith("minecraft:") || !v.done) continue;
+    const id = rawId.slice("minecraft:".length);
+    if (!getAdvancement(id)) continue;
+    let earliest: RecordedTime | undefined;
+    for (const stamp of Object.values(v.criteria ?? {})) {
+      const time = typeof stamp === "string" ? recordedTime(stamp) : undefined;
+      if (compareTimes(time, earliest) < 0) earliest = time;
     }
+    const credited = holders.get(id) ?? [];
+    credited.push({ bot: b, time: earliest });
+    holders.set(id, credited);
   }
 }
 
-const sorted = [...entries.values()].sort((a, b) => a.earnedAt.localeCompare(b.earnedAt));
+const sorted: Entry[] = [...holders]
+  .map(([id, credited]) => {
+    const node = getAdvancement(id)!;
+    credited.sort((a, b) => compareTimes(a.time, b.time));
+    return {
+      id,
+      title: node.title,
+      description: node.description,
+      category: node.category,
+      earnedAt: credited[0].time?.text ?? "",
+      by: credited.map(({ bot }) => bot),
+    };
+  })
+  .sort((a, b) => compareTimes(recordedTime(a.earnedAt), recordedTime(b.earnedAt)));
 
 const categories: Record<string, { earned: number; total: number }> = {};
 for (const a of ALL_ADVANCEMENTS) {
