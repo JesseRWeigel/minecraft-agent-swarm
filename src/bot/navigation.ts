@@ -434,7 +434,7 @@ const phantomStreak = new WeakMap<Bot, { key: string; n: number }>();
 /** Dig the hand-diggable blocks around a wedged bot: the four neighbours at
  *  feet and head level, and the two blocks overhead. Leaves, saplings and
  *  bushes count too. Bounded to eight blocks; returns how many were cleared. */
-async function clearExit(bot: Bot): Promise<number> {
+async function clearExit(bot: Bot, canContinue: () => boolean): Promise<number> {
   const f = bot.entity.position.floored();
   const soft = (name: string) =>
     SOFT_BLOCKS.has(name) ||
@@ -455,7 +455,7 @@ async function clearExit(bot: Bot): Promise<number> {
   }
   let cleared = 0;
   for (const p of targets) {
-    if (cleared >= 8) break;
+    if (cleared >= 8 || !canContinue()) break;
     const b = bot.blockAt(p);
     if (!b || !soft(b.name) || !bot.canDigBlock(b)) continue;
     try {
@@ -932,6 +932,7 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
             const streak = ph && ph.key === key ? ph.n + 1 : 1;
             phantomStreak.set(bot, { key, n: streak });
             const finish = () => {
+              if (settled) return;
               if (!ownsMovement()) {
                 settled = true;
                 finishTimers();
@@ -979,7 +980,7 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
               return;
             }
             if (streak >= 3 && streak % 3 === 0) {
-              clearExit(bot)
+              clearExit(bot, () => !settled && ownsMovement())
                 .then((n) => {
                   if (n > 0)
                     console.log(`[Nav] ${bot.username} cleared ${n} soft blocks around ${here.floored()} to get out`);

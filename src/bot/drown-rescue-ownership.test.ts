@@ -800,3 +800,43 @@ test(
     assert.equal(w.bot.controlState.forward, false);
   }),
 );
+
+test(
+  "phantom recovery does not dig or press controls after its walk times out",
+  withClock(async () => {
+    const w = fakeWorld();
+    w.state.submerged = false;
+    w.bot.oxygenLevel = 20;
+    w.bot.blockAt = () => ({ name: "dirt" });
+    w.bot.canDigBlock = () => true;
+    const target = { ...goal(), isEnd: () => false };
+    for (let i = 0; i < 2; i++) {
+      const warm = safeGoto(w.asBot, target, 15_000);
+      void warm.catch(() => {});
+      w.finishGoto();
+      await flush();
+      await advance(750);
+      await assert.rejects(warm, /No route/);
+    }
+    let digs = 0;
+    let finishDig!: () => void;
+    w.bot.dig = async () => {
+      digs++;
+      if (digs === 1) await new Promise<void>((resolve) => (finishDig = resolve));
+    };
+
+    const timedOut = track(safeGoto(w.asBot, target, 400));
+    w.finishGoto();
+    await flush();
+    assert.equal(digs, 1);
+    await advance(450);
+    assert.equal(timedOut.state, "rejected");
+    assert.match(String(timedOut.error), /timed out/);
+
+    finishDig();
+    await flush();
+    assert.equal(digs, 1, "timed-out recovery must not start another dig");
+    assert.equal(w.bot.controlState.forward, false);
+    assert.equal(w.bot.controlState.jump, false);
+  }),
+);
