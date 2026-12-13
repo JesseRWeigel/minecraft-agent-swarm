@@ -435,7 +435,6 @@ function installFakeTimeouts() {
       }
       return await promise;
     },
-    flushAsync: () => new Promise<void>((r) => realSetTimeout(r, 0)),
     restore: () => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
@@ -510,6 +509,10 @@ test("executeAction: mine_block digSafe timeout handles missing bot.entity witho
   try {
     const targetPos = new Vec3(1, 64, 0);
     const block = { name: "cobblestone", position: targetPos };
+    let started!: () => void;
+    const digStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
     const bot = mockBot({
       version: "1.21.4",
       registry: mcRegistry,
@@ -519,14 +522,19 @@ test("executeAction: mine_block digSafe timeout handles missing bot.entity witho
       blockAt: (p: Vec3) => (p.equals(targetPos) ? block : { name: "air", position: p }),
       digTime: () => 500,
       stopDigging: () => {},
-      dig: () => new Promise<void>(() => {}),
+      dig: () => {
+        started();
+        return new Promise<void>(() => {});
+      },
     });
 
     const actionPromise = executeAction(bot, "mine_block", { blockType: "cobblestone" });
-    await clock.flushAsync();
-    await clock.flushAsync();
+    await Promise.race([
+      digStarted,
+      actionPromise.then((result) => assert.fail(`Mine action finished before the dig started: ${result}`)),
+    ]);
 
-    // Bot disconnects mid-dig before the 12.75s digSafe timer fires.
+    // Disconnect after the dig actually begins, not after a fixed number of event-loop turns.
     bot.entity = undefined;
     const result = await clock.drainUntil(actionPromise, 20_000);
 
