@@ -29,6 +29,23 @@ export interface CommandContext {
   goToPlayer(username: string): Promise<void>;
 }
 
+interface ComeLifecycleState {
+  epoch: number;
+  activeCount: number;
+  resumeOnFinish: boolean;
+}
+
+const comeStates = new WeakMap<CommandBrain, ComeLifecycleState>();
+
+function getComeState(brain: CommandBrain): ComeLifecycleState {
+  let state = comeStates.get(brain);
+  if (!state) {
+    state = { epoch: 0, activeCount: 0, resumeOnFinish: false };
+    comeStates.set(brain, state);
+  }
+  return state;
+}
+
 function sendInventory(bot: CommandBot, items: string[]): void {
   if (!items.length) {
     bot.chat("Inventory: empty");
@@ -66,30 +83,51 @@ export async function executeChatCommand(
       return;
     }
     case "come": {
-      const wasPaused = brain.getStatus().paused;
+      const comeState = getComeState(brain);
+      if (comeState.activeCount === 0) {
+        comeState.resumeOnFinish = !brain.getStatus().paused;
+      }
+      const myEpoch = ++comeState.epoch;
+      comeState.activeCount += 1;
       brain.pause();
       context.abortActiveSkill();
       context.stopMovement();
       try {
         await context.goToPlayer(username);
-        bot.chat(`Arrived near ${username}.`);
+        if (comeState.epoch === myEpoch) {
+          bot.chat(`Arrived near ${username}.`);
+        }
       } catch (error) {
-        bot.chat(`Could not reach ${username}: ${error instanceof Error ? error.message : String(error)}`);
+        if (comeState.epoch === myEpoch) {
+          bot.chat(`Could not reach ${username}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       } finally {
-        if (!wasPaused) brain.resume();
+        comeState.activeCount = Math.max(0, comeState.activeCount - 1);
+        if (comeState.epoch === myEpoch && comeState.activeCount === 0 && comeState.resumeOnFinish) {
+          comeState.resumeOnFinish = false;
+          brain.resume();
+        }
       }
       return;
     }
-    case "stay":
+    case "stay": {
+      const comeState = getComeState(brain);
+      comeState.epoch += 1;
+      comeState.resumeOnFinish = false;
       brain.pause();
       context.abortActiveSkill();
       context.stopMovement();
       bot.chat("Paused. I will hold position until !resume.");
       return;
-    case "resume":
+    }
+    case "resume": {
+      const comeState = getComeState(brain);
+      comeState.epoch += 1;
+      comeState.resumeOnFinish = false;
       brain.resume();
       bot.chat("Autonomous behavior resumed.");
       return;
+    }
     case "inventory": {
       const contents = bot.inventory.items().map((item) => `${item.name} x${item.count}`);
       sendInventory(bot, contents);

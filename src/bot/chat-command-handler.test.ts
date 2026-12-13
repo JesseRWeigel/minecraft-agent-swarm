@@ -99,3 +99,79 @@ test("goal commands update memory and request a fresh plan", async () => {
   assert.equal(state.getGoal(), undefined);
   assert.deepEqual(state.calls, ["set-goal", "replan", "clear-goal", "replan"]);
 });
+
+test("stay issued during an in-flight !come walk keeps the bot paused instead of resuming autonomy", async () => {
+  const state = setup();
+  let paused = false;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: paused ? "idle" : "mining", goal: "build" });
+
+  let finishWalk!: (err?: Error) => void;
+  state.context.goToPlayer = () =>
+    new Promise<void>((resolve, reject) => {
+      state.calls.push("goto:Owner");
+      finishWalk = (err) => (err ? reject(err) : resolve());
+    });
+  state.context.stopMovement = () => {
+    state.calls.push("stop");
+    if (finishWalk) finishWalk(new Error("navigation cancelled"));
+  };
+
+  const comePromise = executeChatCommand({ name: "come" }, "Owner", state.context);
+  await executeChatCommand({ name: "stay" }, "Owner", state.context);
+  await comePromise;
+
+  assert.equal(paused, true);
+  assert.ok(!state.calls.includes("resume"));
+  assert.deepEqual(state.messages, ["Paused. I will hold position until !resume."]);
+});
+
+test("overlapping !come commands do not resume autonomy mid-walk and still resume once the latest walk finishes", async () => {
+  const state = setup();
+  let paused = false;
+  state.context.brain.pause = () => {
+    paused = true;
+    state.calls.push("pause");
+  };
+  state.context.brain.resume = () => {
+    paused = false;
+    state.calls.push("resume");
+  };
+  state.context.brain.getStatus = () => ({ paused, action: paused ? "idle" : "mining", goal: "build" });
+
+  const resolvers: Array<() => void> = [];
+  state.context.goToPlayer = (username) =>
+    new Promise<void>((resolve) => {
+      state.calls.push(`goto:${username}`);
+      resolvers.push(resolve);
+    });
+  state.context.stopMovement = () => {
+    state.calls.push("stop");
+    if (resolvers.length === 1) {
+      const first = resolvers.shift()!;
+      first();
+    }
+  };
+
+  const firstCome = executeChatCommand({ name: "come" }, "Alice", state.context);
+  const secondCome = executeChatCommand({ name: "come" }, "Bob", state.context);
+  await firstCome;
+
+  // Autonomy must remain paused while Bob's superseding !come walk is still in flight.
+  assert.equal(paused, true);
+  assert.ok(!state.calls.includes("resume"));
+
+  resolvers.shift()!();
+  await secondCome;
+
+  assert.equal(paused, false);
+  assert.equal(state.calls.filter((c) => c === "resume").length, 1);
+  assert.deepEqual(state.messages, ["Arrived near Bob."]);
+});
