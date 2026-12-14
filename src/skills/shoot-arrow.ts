@@ -3,7 +3,7 @@ import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
 import mcDataLoader from "minecraft-data";
-import { baseMoves, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
+import { baseMoves, holdNavigationItem, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 
 /**
  * shoot_arrow — Take Aim, deterministically.
@@ -176,20 +176,11 @@ export const shootArrowSkill: Skill = {
     if (interrupted()) return yielded();
     const usingCrossbow = !!crossbow;
 
-    let itemActive = false;
+    let releaseItem = () => {};
     const activate = () => {
-      itemActive = true;
-      bot.activateItem();
+      releaseItem = holdNavigationItem(bot);
     };
-    const deactivate = () => {
-      if (!itemActive) return;
-      itemActive = false;
-      try {
-        bot.deactivateItem();
-      } catch {
-        /* disconnected */
-      }
-    };
+    const deactivate = () => releaseItem();
 
     let shots = 0;
     let hit = false;

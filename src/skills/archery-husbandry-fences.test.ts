@@ -274,6 +274,57 @@ test("shoot_arrow yields when movement changes hands mid-stalk without equipping
   }
 });
 
+for (const item of ["bow", "crossbow"]) {
+  test(`shoot_arrow releases the held ${item} before a new owner starts using an item`, async () => {
+    const clock = installFakeTimeouts();
+    try {
+      const sheep = { id: 123, name: "sheep", isValid: true, position: new Vec3(203, 64, 200) };
+      let heldBy: "archery" | "new owner" | undefined;
+      const releases: Array<typeof heldBy> = [];
+      const bot: any = Object.assign(new EventEmitter(), {
+        username: "Blade",
+        version: "1.21.4",
+        registry: mcRegistry,
+        entity: { position: new Vec3(200, 64, 200), velocity: new Vec3(0, 0, 0), onGround: true },
+        blockAt: flatBlockAt(64),
+        inventory: {
+          items: () => [
+            { name: item, count: 1 },
+            { name: "arrow", count: 4 },
+          ],
+        },
+        nearestEntity: (pred: (e: unknown) => boolean) => (pred(sheep) ? sheep : null),
+        pathfinder: { setMovements: () => {} },
+        equip: async () => {},
+        lookAt: async () => {},
+        activateItem: () => {
+          heldBy = "archery";
+          setTimeout(() => {
+            bumpNavGeneration(bot);
+            heldBy = "new owner";
+          }, 50);
+        },
+        deactivateItem: () => {
+          releases.push(heldBy);
+          heldBy = undefined;
+        },
+      });
+      const result = await clock.drainUntil(
+        withNavigationScope(captureNavigationScope(bot), () =>
+          shootArrowSkill.execute(bot, {}, new AbortController().signal, () => {}),
+        ),
+      );
+      assert.equal(result.success, false);
+      assert.deepEqual(releases, ["archery"]);
+      assert.equal(heldBy, "new owner");
+      assert.equal(bot.listenerCount("entityHurt"), 0);
+      assert.equal(clock.pendingCount(), 0);
+    } finally {
+      clock.restore();
+    }
+  });
+}
+
 test("breed_animals clears settled 30s stash timers and stops luring when navigation changes hands", async () => {
   const clock = installFakeTimeouts();
   try {
