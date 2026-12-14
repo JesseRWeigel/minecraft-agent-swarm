@@ -566,8 +566,29 @@ function navDiag(bot: Bot, goal: any, reason: string): string {
   const doorNote = door ? ` door=${door.name}@${door.position.x},${door.position.y},${door.position.z}` : "";
   return `[NavDiag] ${bot.username} ${reason}: goal=${goal?.constructor?.name ?? "?"}(${gx},${gy},${gz}) dist=${dist} lastPath=${lp?.status ?? "-"}/${lp?.length ?? 0} (${age}) moving=${moving}${resetNote} ${pfState} ctrl=${ctrl} vel=${vel} feet=${feet} on=${below}${doorNote}${evNote}`;
 }
+// The handoff's manual back-step does not always belong to a pathfinder
+// goal. Release it at takeover, before the new owner sets its own controls.
+const handoffBackStep = new WeakMap<Bot, () => void>();
+
+export function holdHandoffBackStep(bot: Bot): () => void {
+  handoffBackStep.get(bot)?.();
+  const release = () => {
+    if (handoffBackStep.get(bot) !== release) return;
+    handoffBackStep.delete(bot);
+    bot.setControlState("back", false);
+  };
+  bot.setControlState("back", true);
+  handoffBackStep.set(bot, release);
+  return release;
+}
+
 export function bumpNavGeneration(bot: Bot): void {
   navGeneration.set(bot, (navGeneration.get(bot) ?? 0) + 1);
+  try {
+    handoffBackStep.get(bot)?.();
+  } catch {
+    // A disconnected bot may no longer accept controls.
+  }
 }
 export function getNavGeneration(bot: Bot): number {
   return navGeneration.get(bot) ?? 0;

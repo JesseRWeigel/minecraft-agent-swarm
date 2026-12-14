@@ -564,3 +564,78 @@ for (const replacement of [false, true]) {
     assert.equal(getDigsStopped() - stopsBefore, replacement ? 0 : 1);
   });
 }
+
+test("qualification: registered skill uses its watchdog after its own walk", async (t) => {
+  const realSetTimeout = globalThis.setTimeout;
+  let triggerOuter: (() => void) | undefined;
+  t.mock.method(globalThis, "setTimeout", (fn: (...args: any[]) => void, ms: number, ...args: any[]) => {
+    if (ms === 500) triggerOuter = () => fn(...args);
+    return realSetTimeout(fn, ms, ...args);
+  });
+  const walked = deferred(),
+    finish = deferred();
+  const { bot, getGoalsCleared, getDigsStopped } = createMockBot({ on: () => {}, removeListener: () => {} });
+  const goal = { isEnd: () => false, heuristic: () => 0 };
+  const name = "qualified_nested_walk_timeout";
+  registerGeneratedSkill({
+    name,
+    description: "nested test",
+    params: {},
+    timeoutMs: 500,
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      await safeGoto(bot, goal);
+      walked.resolve();
+      await finish.promise;
+      return { success: true, message: "Done" };
+    },
+  });
+  try {
+    const a = executeAction(bot, name, {});
+    await walked.promise;
+    const prior = [getGoalsCleared(), getDigsStopped()];
+    clearGeneratedSkills(); // Do not request refinement for a synthetic timeout.
+    assert.ok(triggerOuter);
+    triggerOuter();
+    assert.match(await a, /timed out after 0.5s/);
+    assert.deepEqual([getGoalsCleared() - prior[0], getDigsStopped() - prior[1]], [1, 1]);
+  } finally {
+    finish.resolve();
+    clearGeneratedSkills();
+  }
+});
+
+test("qualification: a completed material dig cannot let Phase 2 reclaim newer movement", async () => {
+  const digging = deferred(),
+    finish = deferred();
+  const { bot, items } = createMockBot({
+    findBlock: () => ({ name: "oak_log", position: new Vec3(4, 64, 0) }),
+    dig: async () => {
+      digging.resolve();
+      await finish.promise;
+      items.push({ name: "oak_log", count: 1 });
+    },
+  });
+  let executeCalls = 0;
+  const running = runSkill(
+    bot,
+    {
+      name: "phase_transition_qual",
+      description: "phase test",
+      params: {},
+      estimateMaterials: () => ({ oak_log: 1 }),
+      execute: async () => {
+        executeCalls++;
+        return { success: true, message: "Built!" };
+      },
+    },
+    {},
+  );
+  assert.equal(await Promise.race([digging.promise.then(() => "dig"), running]), "dig");
+  bumpNavGeneration(bot);
+  const generation = getNavGeneration(bot);
+  finish.resolve();
+  assert.match(await running, /interrupt|abort/i);
+  assert.equal(executeCalls, 0);
+  assert.equal(getNavGeneration(bot), generation);
+});

@@ -759,8 +759,8 @@ test("give_item: does not touch controls or launch a drop-reclaim walk after mov
   assert.equal(tossed, true);
 
   // Reactive flee claims movement while the 1200ms back-step is sleeping.
+  bumpNavGeneration(bot); // synchronous transfer releases the old owner’s back input
   takenOver = true;
-  bumpNavGeneration(bot);
 
   t.mock.timers.tick(1200);
   for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -897,4 +897,71 @@ test("gather_wood does not plant when its equip finishes after another owner tak
   finishEquip();
   await result;
   assert.equal(placements, 0);
+});
+
+test("qualification: an independent direct action releases the old handoff back-step", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const items = [{ name: "diamond", type: 264, count: 2 }];
+  const controlEventsAfterTakeover: Array<[string, boolean]> = [];
+  let gotoAfterTakeover = 0;
+  let backHeld = false;
+  let takenOver = false;
+  let tossed = false;
+
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    inventory: {
+      items: () => items,
+      emptySlotCount: () => 30,
+    },
+    players: {
+      Forge: { entity: { position: new Vec3(1.5, 64, 0) } },
+    },
+    entities: {
+      99: { id: 99, name: "item", position: new Vec3(1, 64, 0) },
+    },
+    lookAt: async () => {},
+    toss: async (_type: number, _meta: number | null, amount: number) => {
+      items[0].count -= amount;
+      tossed = true;
+    },
+    setControlState: (key: string, state: boolean) => {
+      if (key === "back") backHeld = state;
+      if (takenOver) controlEventsAfterTakeover.push([key, state]);
+    },
+    on: () => {},
+    removeListener: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      goto: async () => {
+        if (takenOver) gotoAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+  });
+
+  const givePromise = executeAction(bot, "give_item", { to: "Forge", item: "diamond", count: 1 });
+  for (let i = 0; i < 15 && !tossed; i++) await Promise.resolve();
+  assert.equal(tossed, true);
+
+  for (let i = 0; i < 10 && !backHeld; i++) await Promise.resolve();
+  assert.equal(backHeld, true);
+  await executeAction(bot, "idle", {});
+  takenOver = true;
+
+  t.mock.timers.tick(1200);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  t.mock.timers.tick(2500);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  t.mock.timers.tick(2000);
+
+  await givePromise;
+  assert.equal(backHeld, false, "old handoff back-step cannot survive navigation takeover");
+  assert.deepEqual(controlEventsAfterTakeover, [], "superseded give_item must not mutate control states after handoff");
+  assert.equal(gotoAfterTakeover, 0, "superseded give_item must not launch a drop-reclaim walk after handoff");
 });

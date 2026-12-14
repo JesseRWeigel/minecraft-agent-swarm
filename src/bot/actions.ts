@@ -48,6 +48,7 @@ import {
   collectNearbyDrops,
   bumpNavGeneration,
   captureNavigationScope,
+  holdHandoffBackStep,
   ownsCurrentNavigation,
   ownsNavigation,
   withNavigationScope,
@@ -1424,12 +1425,12 @@ async function giveItem(bot: Bot, to: string, itemName: string, count: number): 
   // race — Forge "gave" Blade four gold, the ground cleared, delivery was
   // "confirmed", and the ingots were back in Forge's pocket the whole time.
   // Backing off leaves the drop inside the recipient's magnet alone.
-  bot.setControlState("back", true);
+  const releaseBackStep = holdHandoffBackStep(bot);
   await new Promise((r) => setTimeout(r, 1200));
   if (!ownsMovement()) {
     return `Tossed ${toGive}x ${item.name} toward ${to} before movement changed hands.`;
   }
-  bot.setControlState("back", false);
+  releaseBackStep();
   await new Promise((r) => setTimeout(r, 2500)); // pickup time
   if (!ownsMovement()) {
     return `Tossed ${toGive}x ${item.name} toward ${to} before movement changed hands.`;
