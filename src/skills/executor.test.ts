@@ -10,7 +10,7 @@ import { Vec3 } from "vec3";
 import { executeAction } from "../bot/actions.js";
 import { BotBrain } from "../bot/brain.js";
 import type { BotMemoryStore, SkillAttempt } from "../bot/memory.js";
-import { collectNearbyDrops } from "../bot/navigation.js";
+import { bumpNavGeneration, collectNearbyDrops, getNavGeneration, safeGoto } from "../bot/navigation.js";
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
 import {
   abortActiveSkill,
@@ -481,4 +481,161 @@ test("an equip finishing after the gathering timeout cannot place a crafting tab
   // Give the old coroutine a turn, including any dynamic import of vec3.
   await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
   assert.equal(placements, 0);
+});
+
+test("runSkill: hard watchdog frees the skill slot without resetting a newer movement owner", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const started = deferred();
+  let goalsClearedAfterTakeover = 0;
+  let digsStoppedAfterTakeover = 0;
+  let takenOver = false;
+
+  const { bot } = createMockBot({
+    pathfinder: {
+      setMovements: () => {},
+      goto: () => Promise.resolve(),
+      setGoal: (goal: unknown) => {
+        if (takenOver && goal === null) goalsClearedAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    stopDigging: () => {
+      if (takenOver) digsStoppedAfterTakeover++;
+    },
+  });
+
+  const hungSkill: Skill = {
+    name: "hung_skill_after_flee_takeover",
+    description: "Hangs after a reactive flee takes over movement",
+    params: {},
+    timeoutMs: 250,
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      started.resolve();
+      return await new Promise(() => {});
+    },
+  };
+
+  const running = runSkill(bot, hungSkill, {});
+  await started.promise;
+
+  // Reactive flee claims pathfinder before the skill's 250ms watchdog expires.
+  takenOver = true;
+  bumpNavGeneration(bot);
+  const fleeGen = getNavGeneration(bot);
+
+  t.mock.timers.tick(250);
+  const outcome = await running;
+  assert.match(outcome, /timed out/);
+  assert.equal(isSkillRunning(bot), false);
+  assert.equal(getNavGeneration(bot), fleeGen, "expired skill watchdog must not bump a newer owner's navGeneration");
+  assert.equal(goalsClearedAfterTakeover, 0, "expired skill watchdog must not clear the newer owner's pathfinder goal");
+  assert.equal(digsStoppedAfterTakeover, 0, "expired skill watchdog must not stop the newer owner's dig");
+});
+
+for (const replacement of [false, true]) {
+  test(`runSkill: watchdog ${replacement ? "leaves an independent walk alone" : "still owns cleanup after its own walk"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const beganWork = deferred();
+    const { bot, getGoalsCleared, getDigsStopped } = createMockBot({ on: () => {}, removeListener: () => {} });
+    const goal = { isEnd: () => false, heuristic: () => 0 };
+    const skill: Skill = {
+      name: "walk_then_hang",
+      description: "Models a walk followed by work waiting on a server response",
+      params: {},
+      timeoutMs: 250,
+      estimateMaterials: () => ({}),
+      execute: async () => {
+        await safeGoto(bot, goal);
+        beganWork.resolve();
+        return await new Promise(() => {});
+      },
+    };
+
+    const running = runSkill(bot, skill, {});
+    await beganWork.promise;
+    if (replacement) await safeGoto(bot, goal);
+    const clearBefore = getGoalsCleared();
+    const stopsBefore = getDigsStopped();
+    t.mock.timers.tick(250);
+    assert.match(await running, /timed out/);
+    assert.equal(getGoalsCleared() - clearBefore, replacement ? 0 : 1);
+    assert.equal(getDigsStopped() - stopsBefore, replacement ? 0 : 1);
+  });
+}
+
+test("qualification: registered skill uses its watchdog after its own walk", async (t) => {
+  const realSetTimeout = globalThis.setTimeout;
+  let triggerOuter: (() => void) | undefined;
+  t.mock.method(globalThis, "setTimeout", (fn: (...args: any[]) => void, ms: number, ...args: any[]) => {
+    if (ms === 500) triggerOuter = () => fn(...args);
+    return realSetTimeout(fn, ms, ...args);
+  });
+  const walked = deferred(),
+    finish = deferred();
+  const { bot, getGoalsCleared, getDigsStopped } = createMockBot({ on: () => {}, removeListener: () => {} });
+  const goal = { isEnd: () => false, heuristic: () => 0 };
+  const name = "qualified_nested_walk_timeout";
+  registerGeneratedSkill({
+    name,
+    description: "nested test",
+    params: {},
+    timeoutMs: 500,
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      await safeGoto(bot, goal);
+      walked.resolve();
+      await finish.promise;
+      return { success: true, message: "Done" };
+    },
+  });
+  try {
+    const a = executeAction(bot, name, {});
+    await walked.promise;
+    const prior = [getGoalsCleared(), getDigsStopped()];
+    clearGeneratedSkills(); // Do not request refinement for a synthetic timeout.
+    assert.ok(triggerOuter);
+    triggerOuter();
+    assert.match(await a, /timed out after 0.5s/);
+    assert.deepEqual([getGoalsCleared() - prior[0], getDigsStopped() - prior[1]], [1, 1]);
+  } finally {
+    finish.resolve();
+    clearGeneratedSkills();
+  }
+});
+
+test("qualification: a completed material dig cannot let Phase 2 reclaim newer movement", async () => {
+  const digging = deferred(),
+    finish = deferred();
+  const { bot, items } = createMockBot({
+    findBlock: () => ({ name: "oak_log", position: new Vec3(4, 64, 0) }),
+    dig: async () => {
+      digging.resolve();
+      await finish.promise;
+      items.push({ name: "oak_log", count: 1 });
+    },
+  });
+  let executeCalls = 0;
+  const running = runSkill(
+    bot,
+    {
+      name: "phase_transition_qual",
+      description: "phase test",
+      params: {},
+      estimateMaterials: () => ({ oak_log: 1 }),
+      execute: async () => {
+        executeCalls++;
+        return { success: true, message: "Built!" };
+      },
+    },
+    {},
+  );
+  assert.equal(await Promise.race([digging.promise.then(() => "dig"), running]), "dig");
+  bumpNavGeneration(bot);
+  const generation = getNavGeneration(bot);
+  finish.resolve();
+  assert.match(await running, /interrupt|abort/i);
+  assert.equal(executeCalls, 0);
+  assert.equal(getNavGeneration(bot), generation);
 });

@@ -16,7 +16,14 @@ import { gatherMaterials } from "./materials.js";
 import { updateOverlay } from "../stream/overlay.js";
 import { recordSkillAttempt } from "../bot/memory.js";
 import { getBotMemoryStore, registerBotMemory } from "../bot/memory-registry.js";
-import { bumpNavGeneration } from "../bot/navigation.js";
+import {
+  advanceOwnedNavigation,
+  bumpNavGeneration,
+  captureNavigationScope,
+  inheritedNavigationScope,
+  ownsNavigation,
+  withNavigationScope,
+} from "../bot/navigation.js";
 
 /** Associates a bot with its memory store before skill execution begins. */
 export { registerBotMemory };
@@ -97,6 +104,11 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
     return `Already running skill "${active.skill.name}". Wait for it to finish.`;
   }
 
+  const parentScope = inheritedNavigationScope(bot);
+  if (parentScope && !ownsNavigation(parentScope)) {
+    return `Skill "${skill.name}" interrupted after movement changed hands.`;
+  }
+
   const abortController = new AbortController();
   const { signal } = abortController;
   const startTime = Date.now();
@@ -146,23 +158,27 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
   // hike + 130-block descent + tunnel and died at 240s mid-journey in run
   // 370, y=-14 of -58); every phase inside such skills is itself time-boxed.
   const MAX_SKILL_MS = skill.timeoutMs ?? 240_000;
+  const navScope = parentScope ?? captureNavigationScope(bot);
   let watchdog: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<PhaseRunOutcome>((resolve) => {
     watchdog = setTimeout(() => {
-      // Deliberate takeover: the skill being killed must not retry its walks.
-      bumpNavGeneration(bot);
-      try {
-        bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
-      } catch {
-        /* best effort */
-      }
-      try {
-        // Release a hung bot.dig too — otherwise the orphaned skill promise
-        // stays blocked on it and keeps contesting the pathfinder with the
-        // reactive brain (observed: Flora's flee failing "Stuck" mid-hang).
-        bot.stopDigging();
-      } catch {
-        /* wasn't digging */
+      // Only stop movement/digging when this skill still owns navigation; a
+      // reactive flee, drown rescue, or replacement command may already hold it.
+      if (activeSkillMap.get(bot) === state && ownsNavigation(navScope)) {
+        bumpNavGeneration(bot);
+        try {
+          bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+        } catch {
+          /* best effort */
+        }
+        try {
+          // Release a hung bot.dig too — otherwise the orphaned skill promise
+          // stays blocked on it and keeps contesting the pathfinder with the
+          // reactive brain (observed: Flora's flee failing "Stuck" mid-hang).
+          bot.stopDigging();
+        } catch {
+          /* wasn't digging */
+        }
       }
       resolve({
         kind: "completed",
@@ -193,7 +209,7 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
     if (materialsList.length > 0) {
       const summary = materialsList.map(([k, v]) => `${v}x ${k}`).join(", ");
       console.log(`[Skill] Materials needed: ${summary}`);
-      bumpNavGeneration(bot);
+      if (!advanceOwnedNavigation(bot)) return { kind: "interrupted" };
 
       try {
         const gatherResult = await gatherMaterials(bot, materialsNeeded, signal, (msg, pct) => {
@@ -221,7 +237,7 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
     // Phase 2: Execute the skill. This skill is now the pathfinder's legitimate
     // owner — advance the nav generation so any earlier walk (a zombie skill's
     // still-unwinding safeGoto) stops retrying itself back into contention.
-    bumpNavGeneration(bot);
+    if (!advanceOwnedNavigation(bot)) return { kind: "interrupted" };
     const result = await skill.execute(bot, params, signal, (p) => {
       progress({
         ...p,
@@ -241,7 +257,7 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
   };
 
   try {
-    const outcome = await Promise.race([runPhases(), timeoutPromise]);
+    const outcome = await Promise.race([withNavigationScope(navScope, runPhases), timeoutPromise]);
 
     if (outcome.kind === "interrupted") {
       lastSkillOutcome.set(bot, { skill: skill.name, success: false });

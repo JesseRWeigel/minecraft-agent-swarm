@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { executeAction } from "./actions.js";
+import { bumpNavGeneration, getNavGeneration } from "./navigation.js";
 
 // ── Minimal mock bot ────────────────────────────────────────────────────────
 
@@ -564,4 +565,403 @@ test("executeAction: place_block leaves no tryPlace timeout timer behind after s
 
   assert.equal(result, "Placed cobblestone.");
   assert.ok(after <= before, `place_block leaked ${after - before} timer(s)`);
+});
+
+const r15Registry = mcDataLoader("1.21.4");
+
+test("executeAction: direct-action timeout does not clobber a newer movement owner", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let consumeStarted = false;
+  let goalsClearedAfterTakeover = 0;
+  let digsStoppedAfterTakeover = 0;
+  let takenOver = false;
+
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    food: 10,
+    items: [{ name: "bread", type: 297, count: 2 }],
+    entity: { position: new Vec3(0, 64, 0), yaw: 0, onGround: true },
+    pathfinder: {
+      setMovements: () => {},
+      goto: () => Promise.resolve(),
+      setGoal: (g: unknown) => {
+        if (takenOver && g === null) goalsClearedAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    consume: () => {
+      consumeStarted = true;
+      return new Promise<void>(() => {});
+    },
+    stopDigging: () => {
+      if (takenOver) digsStoppedAfterTakeover++;
+    },
+  });
+
+  const actionPromise = executeAction(bot, "eat", {});
+  for (let i = 0; i < 15 && !consumeStarted; i++) await Promise.resolve();
+  assert.equal(consumeStarted, true);
+
+  // Reactive flee / command claims movement before DIRECT_ACTION_TIMEOUT_MS fires.
+  takenOver = true;
+  bumpNavGeneration(bot);
+  const ownerGen = getNavGeneration(bot);
+
+  t.mock.timers.tick(150_000);
+  const msg = await actionPromise;
+  assert.match(msg, /timed out after 150s/);
+  assert.equal(getNavGeneration(bot), ownerGen, "expired action watchdog must not bump a newer owner's navGeneration");
+  assert.equal(
+    goalsClearedAfterTakeover,
+    0,
+    "expired action watchdog must not clear the newer owner's pathfinder goal",
+  );
+  assert.equal(digsStoppedAfterTakeover, 0, "expired action watchdog must not abort the newer owner's dig");
+});
+
+test("gather_wood: stops immediately when movement changes hands instead of retrying bushes, floaters, or stash saplings", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  let rejectFirstGoto: ((err: Error) => void) | null = null;
+  let gotoCalls = 0;
+  let setGoalNullAfterTakeover = 0;
+  let digCalls = 0;
+  let takenOver = false;
+
+  const tree1 = new Vec3(12, 58, 0);
+  const tree2 = new Vec3(18, 58, 0);
+  const floater = new Vec3(8, 63, 0);
+
+  const blocks = new Map<string, any>([
+    ["12,58,0", { name: "oak_log", position: tree1, boundingBox: "block" }],
+    ["12,57,0", { name: "dirt", position: new Vec3(12, 57, 0), boundingBox: "block" }],
+    ["18,58,0", { name: "oak_log", position: tree2, boundingBox: "block" }],
+    ["18,57,0", { name: "dirt", position: new Vec3(18, 57, 0), boundingBox: "block" }],
+    ["8,63,0", { name: "oak_log", position: floater, boundingBox: "block" }],
+    ["8,62,0", { name: "air", position: new Vec3(8, 62, 0), boundingBox: "empty" }],
+  ]);
+
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    game: { dimension: "minecraft:overworld" },
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    findBlocks: () => [floater, tree1, tree2],
+    blockAt: (p: Vec3) =>
+      blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? {
+        name: "air",
+        position: p,
+        boundingBox: "empty",
+      },
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: (g: unknown) => {
+        if (takenOver && g === null) setGoalNullAfterTakeover++;
+      },
+      goto: () => {
+        gotoCalls++;
+        if (gotoCalls === 1) {
+          return new Promise<void>((_, rej) => {
+            rejectFirstGoto = rej;
+          });
+        }
+        return Promise.reject(new Error("unexpected post-handoff goto"));
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    dig: async () => {
+      digCalls++;
+    },
+  });
+
+  const gatherPromise = executeAction(bot, "gather_wood", { count: 2 });
+  for (let i = 0; i < 12 && gotoCalls === 0; i++) await Promise.resolve();
+  assert.equal(gotoCalls, 1);
+
+  // Reactive flee takes over while bot dips to y=58 (< Y_FLOOR=60) and reconfigures thinkTimeout.
+  bot.entity.position = new Vec3(0, 58, 0);
+  takenOver = true;
+  bumpNavGeneration(bot);
+  bot.pathfinder.thinkTimeout = 7777;
+  rejectFirstGoto!(new Error("Path was stopped before it could be completed."));
+
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  t.mock.timers.tick(1000);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+
+  await gatherPromise;
+  assert.equal(gotoCalls, 1, "superseded gather_wood must not start bush-dig, next-tree, salvage, or sapling walks");
+  assert.equal(
+    setGoalNullAfterTakeover,
+    0,
+    "superseded gather_wood yGuard/walks must not clear the newer owner's goal",
+  );
+  assert.equal(digCalls, 0);
+  assert.equal(
+    bot.pathfinder.thinkTimeout,
+    7777,
+    "superseded gather_wood must not overwrite the newer owner's thinkTimeout",
+  );
+});
+
+test("give_item: does not touch controls or launch a drop-reclaim walk after movement changes hands", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const items = [{ name: "diamond", type: 264, count: 2 }];
+  const controlEventsAfterTakeover: Array<[string, boolean]> = [];
+  let gotoAfterTakeover = 0;
+  let takenOver = false;
+  let tossed = false;
+
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    inventory: {
+      items: () => items,
+      emptySlotCount: () => 30,
+    },
+    players: {
+      Forge: { entity: { position: new Vec3(1.5, 64, 0) } },
+    },
+    entities: {
+      99: { id: 99, name: "item", position: new Vec3(1, 64, 0) },
+    },
+    lookAt: async () => {},
+    toss: async (_type: number, _meta: number | null, amount: number) => {
+      items[0].count -= amount;
+      tossed = true;
+    },
+    setControlState: (key: string, state: boolean) => {
+      if (takenOver) controlEventsAfterTakeover.push([key, state]);
+    },
+    on: () => {},
+    removeListener: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      goto: async () => {
+        if (takenOver) gotoAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+  });
+
+  const givePromise = executeAction(bot, "give_item", { to: "Forge", item: "diamond", count: 1 });
+  for (let i = 0; i < 15 && !tossed; i++) await Promise.resolve();
+  assert.equal(tossed, true);
+
+  // Reactive flee claims movement while the 1200ms back-step is sleeping.
+  bumpNavGeneration(bot); // synchronous transfer releases the old owner’s back input
+  takenOver = true;
+
+  t.mock.timers.tick(1200);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  t.mock.timers.tick(2500);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  t.mock.timers.tick(2000);
+
+  await givePromise;
+  assert.deepEqual(controlEventsAfterTakeover, [], "superseded give_item must not mutate control states after handoff");
+  assert.equal(gotoAfterTakeover, 0, "superseded give_item must not launch a drop-reclaim walk after handoff");
+});
+
+test("gather_wood completes its own approach before digging", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const trunk = new Vec3(12, 64, 0);
+  let digs = 0;
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    game: { dimension: "minecraft:overworld" },
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    findBlocks: () => [trunk],
+    blockAt: (p: Vec3) => ({
+      name: p.equals(trunk) && digs === 0 ? "oak_log" : p.equals(trunk.offset(0, -1, 0)) ? "dirt" : "air",
+      position: p,
+      boundingBox: p.y === 63 ? "block" : "empty",
+    }),
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+      goto: async () => {
+        bot.entity.position = trunk.offset(-2, 0, 0);
+      },
+    },
+    dig: async () => {
+      digs++;
+    },
+  });
+  const gathering = executeAction(bot, "gather_wood", { count: 1 });
+  for (let i = 0; i < 5; i++) {
+    for (let j = 0; j < 20; j++) await Promise.resolve();
+    t.mock.timers.tick(600);
+  }
+  const result = await gathering;
+  assert.equal(digs, 1, result);
+  assert.equal(bot.pathfinder.thinkTimeout, 5000);
+});
+
+test("give_item completes its own approach before tossing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const items = [{ name: "diamond", type: 264, count: 2 }];
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    items,
+    players: { Forge: { entity: { position: new Vec3(6, 64, 0) } } },
+    lookAt: async () => {},
+    toss: async (_type: number, _meta: number | null, amount: number) => {
+      items[0].count -= amount;
+    },
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+      goto: async () => {
+        bot.entity.position = new Vec3(5, 64, 0);
+      },
+    },
+  });
+  const giving = executeAction(bot, "give_item", { to: "Forge", item: "diamond", count: 1 });
+  for (let i = 0; i < 5; i++) {
+    for (let j = 0; j < 20; j++) await Promise.resolve();
+    t.mock.timers.tick(1200);
+  }
+  assert.match(await giving, /delivery confirmed/);
+  assert.equal(items[0].count, 1);
+});
+
+test("gather_wood does not plant when its equip finishes after another owner takes over", async () => {
+  const soil = new Vec3(3, 63, 0);
+  let markEquipping!: () => void;
+  let finishEquip!: () => void;
+  const equipping = new Promise<void>((resolve) => {
+    markEquipping = resolve;
+  });
+  const equip = new Promise<void>((resolve) => {
+    finishEquip = resolve;
+  });
+  let searches = 0;
+  let placements = 0;
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    items: [{ name: "oak_sapling", type: 1, count: 1 }],
+    findBlocks: () => (searches++ === 0 ? [] : [soil]),
+    blockAt: (p: Vec3) => ({ name: p.equals(soil) ? "grass_block" : "air", position: p }),
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+      goto: async () => {
+        bot.entity.position = soil.offset(0, 1, 0);
+      },
+    },
+    equip: () => {
+      markEquipping();
+      return equip;
+    },
+    placeBlock: async () => {
+      placements++;
+    },
+  });
+  const result = executeAction(bot, "gather_wood", {});
+  assert.equal(await Promise.race([equipping.then(() => "equip"), result]), "equip");
+  bumpNavGeneration(bot);
+  finishEquip();
+  await result;
+  assert.equal(placements, 0);
+});
+
+test("qualification: an independent direct action releases the old handoff back-step", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const items = [{ name: "diamond", type: 264, count: 2 }];
+  const controlEventsAfterTakeover: Array<[string, boolean]> = [];
+  let gotoAfterTakeover = 0;
+  let backHeld = false;
+  let takenOver = false;
+  let tossed = false;
+
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    inventory: {
+      items: () => items,
+      emptySlotCount: () => 30,
+    },
+    players: {
+      Forge: { entity: { position: new Vec3(1.5, 64, 0) } },
+    },
+    entities: {
+      99: { id: 99, name: "item", position: new Vec3(1, 64, 0) },
+    },
+    lookAt: async () => {},
+    toss: async (_type: number, _meta: number | null, amount: number) => {
+      items[0].count -= amount;
+      tossed = true;
+    },
+    setControlState: (key: string, state: boolean) => {
+      if (key === "back") backHeld = state;
+      if (takenOver) controlEventsAfterTakeover.push([key, state]);
+    },
+    on: () => {},
+    removeListener: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      goto: async () => {
+        if (takenOver) gotoAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+  });
+
+  const givePromise = executeAction(bot, "give_item", { to: "Forge", item: "diamond", count: 1 });
+  for (let i = 0; i < 15 && !tossed; i++) await Promise.resolve();
+  assert.equal(tossed, true);
+
+  for (let i = 0; i < 10 && !backHeld; i++) await Promise.resolve();
+  assert.equal(backHeld, true);
+  await executeAction(bot, "idle", {});
+  takenOver = true;
+
+  t.mock.timers.tick(1200);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  t.mock.timers.tick(2500);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  t.mock.timers.tick(2000);
+
+  await givePromise;
+  assert.equal(backHeld, false, "old handoff back-step cannot survive navigation takeover");
+  assert.deepEqual(controlEventsAfterTakeover, [], "superseded give_item must not mutate control states after handoff");
+  assert.equal(gotoAfterTakeover, 0, "superseded give_item must not launch a drop-reclaim walk after handoff");
 });
