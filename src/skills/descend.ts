@@ -16,7 +16,7 @@
 import type { Bot } from "mineflayer";
 import { Vec3 } from "vec3";
 import pkg from "mineflayer-pathfinder";
-import { baseMoves, safeGoto } from "../bot/navigation.js";
+import { baseMoves, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 import { holdHands, findDumpCell, type DumpProbe } from "./fluid.js";
 
 const { goals } = pkg;
@@ -137,6 +137,7 @@ async function sealCell(bot: Bot, cell: Vec3): Promise<boolean> {
 }
 
 export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budgetMs = 90_000): Promise<string> {
+  if (!ownsCurrentNavigation(bot)) return "Navigation interrupted after movement changed hands.";
   // A shaft cannot start in a lake. Blade "dug down 80 blocks" from y=69 and
   // ended at y=69 — floating on water, breaking lakebed blocks below him
   // without ever sinking — and Atlas burned three runs at "water 1 below"
@@ -170,6 +171,7 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
     if (shore) {
       bot.pathfinder.setMovements(baseMoves(bot));
       await safeGoto(bot, new goals.GoalNear(shore.x, shore.y, shore.z, 1), 30_000).catch(() => {});
+      if (!ownsCurrentNavigation(bot)) return "Navigation interrupted after movement changed hands.";
     }
     const now = bot.entity.position.floored();
     if (wet(now) || wet(now.offset(0, 1, 0))) {
@@ -185,6 +187,7 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
   // inside four seconds with no reflex anywhere near him: the retries and the
   // hands-busy latch only guard against the brain, and this saboteur is the
   // navigator. Drop the goal outright before the first swing.
+  if (!ownsCurrentNavigation(bot)) return "Navigation interrupted after movement changed hands.";
   bot.pathfinder.setGoal(null);
 
   const startY = Math.floor(bot.entity.position.y);
@@ -208,7 +211,11 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
 
   let seals = 0;
   let perchEscapes = 0;
-  while (Math.floor(bot.entity.position.y) > targetY && shouldKeepDigging(deadline - Date.now(), dug, maxBlocks)) {
+  while (
+    ownsCurrentNavigation(bot) &&
+    Math.floor(bot.entity.position.y) > targetY &&
+    shouldKeepDigging(deadline - Date.now(), dug, maxBlocks)
+  ) {
     // Perched ON a partial block: the instrumentation convicted feet=chest —
     // Atlas parked on a village chest for six straight runs, digging the cell
     // beneath it while the chest held him up. Never dig the perch itself (it
@@ -223,6 +230,9 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
       if (off) {
         bot.pathfinder.setMovements(baseMoves(bot));
         await safeGoto(bot, new goals.GoalBlock(off.x, off.y, off.z), 10_000).catch(() => {});
+        if (!ownsCurrentNavigation(bot)) {
+          return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
+        }
         bot.pathfinder.setGoal(null);
       }
       continue;
@@ -257,10 +267,19 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
     // A sneak-nudge toward the cell centre makes the feet and the shaft agree.
     const c = bot.entity.position;
     if (Math.abs(feet.x + 0.5 - c.x) > 0.3 || Math.abs(feet.z + 0.5 - c.z) > 0.3) {
+      if (!ownsCurrentNavigation(bot)) {
+        return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
+      }
       await bot.lookAt(new Vec3(feet.x + 0.5, c.y + 1.6, feet.z + 0.5), true);
+      if (!ownsCurrentNavigation(bot)) {
+        return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
+      }
       bot.setControlState("sneak", true);
       bot.setControlState("forward", true);
       await new Promise((r) => setTimeout(r, 350));
+      if (!ownsCurrentNavigation(bot)) {
+        return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
+      }
       bot.setControlState("forward", false);
       bot.setControlState("sneak", false);
     }
@@ -268,29 +287,30 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
     const below = bot.blockAt(feet.offset(0, -1, 0));
     if (!below) return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then lost sight of the floor.`;
 
-    // "Digging aborted" is usually not this block's fault: a survival reflex
-    // (flee, eat) calls stopDigging mid-swing, and treating that one aborted
-    // swing as fatal ended four vertical sinks at "Dug down 0". An interrupt
-    // costs one retry, not the descent. Re-equip too — the reflex may have
-    // swapped the pickaxe for a sword.
+    // "Digging aborted" is usually not this block's fault: an item-only reflex
+    // (eat) calls stopDigging mid-swing without claiming movement, and treating
+    // that one aborted swing as fatal ended four vertical sinks at "Dug down 0".
+    // When a movement takeover (flee, !come, drown rescue) claims navigation,
+    // yield immediately instead of re-equipping the pickaxe or digging under
+    // the fleeing bot's feet.
     let broke = false;
     let lastErr = "";
     for (let swing = 0; swing < 3 && !broke; swing++) {
+      if (!ownsCurrentNavigation(bot)) break;
       try {
-        // Five sinks in one hour died at swing zero with every retry also
-        // aborted: in mob-dense caves the reactive brain interrupts every
-        // few seconds, faster than three retries can absorb. Each swing now
-        // raises the same latch the pours use, so the reflex defers for the
-        // couple of seconds the pickaxe needs.
         holdHands(bot, 3_000);
         if (pick && bot.heldItem?.name !== pick.name) await bot.equip(pick, "hand").catch(() => {});
+        if (!ownsCurrentNavigation(bot)) break;
         await bot.dig(below);
         broke = true;
       } catch (err) {
         lastErr = (err as Error).message;
-        if (!/aborted/i.test(lastErr)) break; // a real failure, not an interrupt
+        if (!ownsCurrentNavigation(bot) || !/aborted/i.test(lastErr)) break;
         await new Promise((r) => setTimeout(r, 800)); // let the reflex finish
       }
+    }
+    if (!ownsCurrentNavigation(bot)) {
+      return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
     }
     if (!broke) {
       return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then could not break ${below.name}: ${lastErr}`;

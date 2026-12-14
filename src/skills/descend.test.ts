@@ -114,3 +114,64 @@ test("a fresh budget keeps digging", () => {
 test("the block cap still applies independently of time", () => {
   assert.equal(shouldKeepDigging(60_000, 100, 100), false);
 });
+
+test("digDownTo yields when movement changes hands instead of clearing the new goal or retrying aborted swings", async () => {
+  const { Vec3 } = await import("vec3");
+  const { bumpNavGeneration, captureNavigationScope, withNavigationScope } = await import("../bot/navigation.js");
+  const { digDownTo } = await import("./descend.js");
+
+  let takeoverActive = false;
+  let clearedAfterTakeover = 0;
+  let digCalls = 0;
+  const controls = new Map<string, boolean>();
+
+  const bot: any = {
+    username: "DescendBot",
+    food: 20,
+    heldItem: { name: "iron_pickaxe" },
+    game: { dimension: "minecraft:overworld" },
+    registry: { itemsByName: {}, blocksByName: {} },
+    // Slightly off-centre so the centering nudge runs before the first swing.
+    entity: { position: new Vec3(0.5, 64, 0.5), velocity: new Vec3(0, 0, 0), onGround: true },
+    inventory: {
+      items: () => [{ name: "iron_pickaxe", count: 1 }],
+    },
+    blockAt: (p: any) => {
+      if (p.y < 64) return { name: "stone", position: p, boundingBox: "block" };
+      return { name: "air", position: p, boundingBox: "empty" };
+    },
+    pathfinder: {
+      goal: null,
+      setMovements: () => {},
+      setGoal: (g: unknown) => {
+        if (takeoverActive && g === null) clearedAfterTakeover++;
+        bot.pathfinder.goal = g;
+      },
+      stop: () => {},
+      goto: async () => {},
+    },
+    setControlState: (k: string, v: boolean) => {
+      controls.set(k, v);
+    },
+    lookAt: async () => {},
+    equip: async () => {},
+    dig: async () => {
+      digCalls++;
+      // Survival flee interrupts the swing and claims movement ownership.
+      takeoverActive = true;
+      bumpNavGeneration(bot);
+      bot.pathfinder.goal = { kind: "flee" };
+      controls.set("forward", true);
+      throw new Error("Digging aborted");
+    },
+    on: () => {},
+    removeListener: () => {},
+  };
+
+  const scope = captureNavigationScope(bot);
+  await withNavigationScope(scope, () => digDownTo(bot, 60, 5, 5_000));
+
+  assert.equal(digCalls, 1, "digDownTo must not retry aborted swings after movement changed hands");
+  assert.equal(clearedAfterTakeover, 0, "digDownTo must not clear the takeover owner's pathfinder goal");
+  assert.equal(controls.get("forward"), true, "digDownTo must not release controls owned by the takeover");
+});

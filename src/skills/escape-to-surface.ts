@@ -3,7 +3,7 @@ import { Vec3 } from "vec3";
 import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
-import { baseMoves, safeGoto, headUnderWater, rescueDigging } from "../bot/navigation.js";
+import { baseMoves, safeGoto, headUnderWater, ownsCurrentNavigation, rescueDigging } from "../bot/navigation.js";
 
 /**
  * escape_to_surface — free a bot that has softlocked underground.
@@ -78,6 +78,7 @@ async function settleOnGround(bot: Bot, maxMs = 1_500): Promise<void> {
 /** Direct bare-handed dig sized to the block's real break time — bypasses the
  * pathfinder tool check. Returns true once the block is gone. */
 async function handDig(bot: Bot, x: number, y: number, z: number): Promise<boolean> {
+  if (!ownsCurrentNavigation(bot)) return false;
   const { Vec3 } = await import("vec3");
   const pos = new Vec3(x, y, z);
   const b = bot.blockAt(pos);
@@ -119,6 +120,7 @@ async function handDig(bot: Bot, x: number, y: number, z: number): Promise<boole
     console.log(`[EscapeDebug] ${bot.username}: dig skipped, drown rescue is finishing its own dig`);
     return false;
   }
+  if (!ownsCurrentNavigation(bot)) return false;
   const floating = inWater(bot);
   if (floating) bot.setControlState("jump", true);
   let digTimer: ReturnType<typeof setTimeout> | undefined;
@@ -134,15 +136,17 @@ async function handDig(bot: Bot, x: number, y: number, z: number): Promise<boole
     ]);
   } catch (err: unknown) {
     digError = err instanceof Error ? err.message : String(err);
-    try {
-      bot.stopDigging();
-    } catch {
-      /* wasn't digging */
+    if (ownsCurrentNavigation(bot) && !rescueDigging(bot)) {
+      try {
+        bot.stopDigging();
+      } catch {
+        /* wasn't digging */
+      }
     }
   } finally {
     if (digTimer) clearTimeout(digTimer);
   }
-  if (floating) bot.setControlState("jump", false);
+  if (floating && ownsCurrentNavigation(bot)) bot.setControlState("jump", false);
   const after = bot.blockAt(pos);
   const gone = !after || after.boundingBox !== "block";
   if (!gone) {
@@ -178,17 +182,23 @@ const PILLAR_BLOCKS = new Set([
  * Needs a placeable block; a bot carrying none can't pillar and stays put.
  */
 async function pillarUp(bot: Bot): Promise<boolean> {
+  if (!ownsCurrentNavigation(bot)) return false;
   const startY = feet(bot).y;
   const scaffold = bot.inventory.items().find((i) => PILLAR_BLOCKS.has(i.name));
   if (!scaffold) return false;
   const f = feet(bot);
   // Clear the reachable ceiling straight up so there is air to rise into.
-  for (const dy of [2, 3, 4]) await handDig(bot, f.x, f.y + dy, f.z);
+  for (const dy of [2, 3, 4]) {
+    if (!ownsCurrentNavigation(bot)) return false;
+    await handDig(bot, f.x, f.y + dy, f.z);
+  }
+  if (!ownsCurrentNavigation(bot)) return false;
   try {
     await bot.equip(scaffold, "hand");
   } catch {
     /* equip best-effort */
   }
+  if (!ownsCurrentNavigation(bot)) return false;
   const moves = baseMoves(bot);
   moves.canDig = false; // don't fight the tool check — we hand-cleared the shaft
   moves.allow1by1towers = true;
@@ -364,22 +374,25 @@ export function arrivedInCell(px: number, pz: number, cx: number, cz: number, to
  * arrival, so the corridor is walked one cell per dig.
  */
 async function stepIntoCell(bot: Bot, cx: number, cy: number, cz: number, maxMs = 900): Promise<boolean> {
+  if (!ownsCurrentNavigation(bot)) return false;
   try {
     await bot.lookAt(new Vec3(cx + 0.5, cy + 1, cz + 0.5), true);
   } catch {
     /* look best-effort */
   }
+  if (!ownsCurrentNavigation(bot)) return false;
   const until = Date.now() + maxMs;
   bot.setControlState("forward", true);
   try {
-    while (Date.now() < until) {
+    while (Date.now() < until && ownsCurrentNavigation(bot)) {
       const p = bot.entity.position;
       if (arrivedInCell(p.x, p.z, cx, cz)) return true;
       await new Promise((r) => setTimeout(r, 50));
     }
   } finally {
-    bot.setControlState("forward", false);
+    if (ownsCurrentNavigation(bot)) bot.setControlState("forward", false);
   }
+  if (!ownsCurrentNavigation(bot)) return false;
   const p = bot.entity.position;
   return arrivedInCell(p.x, p.z, cx, cz, 0.8);
 }
@@ -407,7 +420,7 @@ async function handTunnel(
   label: string,
 ): Promise<number> {
   let advanced = 0;
-  for (let k = 1; k <= blocks && !signal.aborted && Date.now() < deadline; k++) {
+  for (let k = 1; k <= blocks && !signal.aborted && ownsCurrentNavigation(bot) && Date.now() < deadline; k++) {
     const cx = f.x + dir[0] * k;
     const cz = f.z + dir[1] * k;
     if (wouldFlood(bot, cx - dir[0], f.y, cz - dir[1], dir[0], dir[1]) && k > 1) break;
@@ -473,6 +486,7 @@ async function walkOutFromWater(
   await safeGoto(bot, new goals.GoalNearXZ(f.x + dx * RELOCATE_BLOCKS, f.z + dz * RELOCATE_BLOCKS, 4), 45_000).catch(
     () => {},
   );
+  if (!ownsCurrentNavigation(bot)) return false;
   const p = bot.entity.position;
   const moved = Math.hypot(p.x - before.x, p.z - before.z);
   console.log(
@@ -495,14 +509,16 @@ function headAboveWater(bot: Bot): boolean {
 }
 
 async function swimUp(bot: Bot): Promise<number> {
+  if (!ownsCurrentNavigation(bot)) return 0;
   const startY = feet(bot).y;
   if (!inWater(bot) || headAboveWater(bot)) return 0; // at the surface: bobbing reads as +1 forever
   let lastY = bot.entity.position.y;
   let stalls = 0;
   bot.setControlState("jump", true);
   try {
-    for (let i = 0; i < 40 && inWater(bot) && !headAboveWater(bot); i++) {
+    for (let i = 0; i < 40 && ownsCurrentNavigation(bot) && inWater(bot) && !headAboveWater(bot); i++) {
       await new Promise((r) => setTimeout(r, 250));
+      if (!ownsCurrentNavigation(bot)) break;
       const y = bot.entity.position.y;
       if (y > lastY + 0.05) {
         lastY = y;
@@ -510,7 +526,7 @@ async function swimUp(bot: Bot): Promise<number> {
       } else if (++stalls >= 6) break; // ceiling or surface reached
     }
   } finally {
-    bot.setControlState("jump", false);
+    if (ownsCurrentNavigation(bot)) bot.setControlState("jump", false);
   }
   const gained = feet(bot).y - startY;
   if (gained > 0) console.log(`[EscapeDebug] ${bot.username}: swam up ${gained} blocks to y=${feet(bot).y}`);
@@ -575,6 +591,12 @@ export const escapeToSurfaceSkill: Skill = {
 
     // Run 636: the two goal resets below cleared the drown reflex's jump key
     // while Forge was sinking; check the air before touching the pathfinder.
+    if (!ownsCurrentNavigation(bot)) {
+      return {
+        success: false,
+        message: "Navigation interrupted after movement changed hands.",
+      };
+    }
     if (headUnderWater(bot) && (bot.oxygenLevel ?? 20) < 16) {
       return {
         success: false,
@@ -630,7 +652,7 @@ export const escapeToSurfaceSkill: Skill = {
     let retreats = 0;
     let relocations = 0;
 
-    while (!signal.aborted && Date.now() < deadline) {
+    while (!signal.aborted && ownsCurrentNavigation(bot) && Date.now() < deadline) {
       if (died) return diedResult();
       if (inWater(bot)) {
         const swam = await swimUp(bot);
@@ -740,6 +762,7 @@ export const escapeToSurfaceSkill: Skill = {
         await handDig(bot, f.x + dx, f.y, f.z + dz);
       }
 
+      if (!ownsCurrentNavigation(bot)) break;
       // Jump-and-forward onto the carved step (manual physics — no pathfinder,
       // which refuses to path pickless through stone).
       try {
@@ -747,12 +770,15 @@ export const escapeToSurfaceSkill: Skill = {
       } catch {
         /* look best-effort */
       }
+      if (!ownsCurrentNavigation(bot)) break;
       bot.setControlState("forward", true);
       if (steppingUp) bot.setControlState("jump", true);
       await new Promise((r) => setTimeout(r, 600));
+      if (!ownsCurrentNavigation(bot)) break;
       bot.setControlState("jump", false);
       bot.setControlState("forward", false);
       await new Promise((r) => setTimeout(r, 200));
+      if (!ownsCurrentNavigation(bot)) break;
 
       const nowY = feet(bot).y;
       if (nowY > lastY) {
@@ -785,6 +811,13 @@ export const escapeToSurfaceSkill: Skill = {
     bot.removeListener("death", onDeath);
     if (died) return diedResult();
     const endY = feet(bot).y;
+    if (!ownsCurrentNavigation(bot)) {
+      return {
+        success: false,
+        message: `Climb interrupted at y=${endY} after movement changed hands.`,
+        stats: { fromY: startY, toY: endY },
+      };
+    }
     return {
       success: endY >= SURFACE_Y && canSeeSky(bot),
       message:
