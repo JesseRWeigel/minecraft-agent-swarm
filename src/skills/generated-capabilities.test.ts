@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { bumpNavGeneration, getNavGeneration } from "../bot/navigation.js";
 import { createGeneratedCapabilityHandler } from "./generated-capabilities.js";
 
 function fakeBot() {
@@ -145,4 +146,53 @@ test("a timed-out mutating capability poisons the invocation before caught-error
     clearTimeout(keepEventLoopAlive);
     releasePlacement?.();
   }
+});
+
+test("capability handler fences out mutating RPCs and does not stop a newer movement owner on timeout or abort", async () => {
+  const { bot, calls } = fakeBot();
+  let releaseGoto: (() => void) | undefined;
+  bot.pathfinder.goto = () =>
+    new Promise<void>((resolve) => {
+      releaseGoto = resolve;
+    });
+
+  const controller = new AbortController();
+  const handle = createGeneratedCapabilityHandler(bot, {
+    signal: controller.signal,
+    operationTimeoutMs: 15,
+  });
+
+  // First walk belongs to the generated skill and advances its owned navigation scope.
+  const firstWalk = handle("navigate", { x: 2, y: 64, z: 2 });
+  // Reactive flee takes over before the capability timeout or abort fires.
+  bumpNavGeneration(bot);
+  const fleeGen = getNavGeneration(bot);
+  calls.length = 0;
+
+  const keepAlive = setTimeout(() => {}, 60);
+  try {
+    await assert.rejects(firstWalk, /timed out|interrupt/i);
+    controller.abort();
+    releaseGoto?.();
+    assert.deepEqual(
+      calls.filter((c) => c === "stop" || c === "stopDigging"),
+      [],
+      "timed-out or aborted generated capability must not clear a newer owner's goal or dig",
+    );
+    assert.equal(getNavGeneration(bot), fleeGen);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+
+  // Fresh handler whose scope loses ownership before an IPC mutation arrives must also reject without touching bot.
+  const controller2 = new AbortController();
+  const handle2 = createGeneratedCapabilityHandler(bot, { signal: controller2.signal });
+  bumpNavGeneration(bot);
+  const nextGen = getNavGeneration(bot);
+  calls.length = 0;
+  await assert.rejects(handle2("navigate", { x: 2, y: 64, z: 2 }), /movement changed hands|interrupt/i);
+  await assert.rejects(handle2("attack", { entityId: 7 }), /movement changed hands|interrupt/i);
+  controller2.abort();
+  assert.deepEqual(calls, []);
+  assert.equal(getNavGeneration(bot), nextGen);
 });

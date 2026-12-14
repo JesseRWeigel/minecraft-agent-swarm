@@ -2,7 +2,13 @@ import type { Bot } from "mineflayer";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
 import mcDataLoader from "minecraft-data";
-import { baseMoves, collectNearbyDrops } from "../bot/navigation.js";
+import {
+  advanceOwnedNavigation,
+  baseMoves,
+  collectNearbyDrops,
+  getNavGeneration,
+  ownsCurrentNavigation,
+} from "../bot/navigation.js";
 
 /** Crafting dependency tree: item → { inputs needed, yield per craft } */
 const CRAFT_TREE: Record<string, { inputs: Record<string, number>; yields: number }> = {
@@ -103,30 +109,48 @@ async function safeGotoWithSignal(bot: Bot, goal: any, signal: AbortSignal, time
       reject(new Error("Aborted"));
       return;
     }
+    if (!advanceOwnedNavigation(bot)) {
+      reject(new Error("Navigation interrupted after movement changed hands."));
+      return;
+    }
+
+    const walkGen = getNavGeneration(bot);
+    const stillCurrentWalk = () => getNavGeneration(bot) === walkGen && ownsCurrentNavigation(bot);
 
     let lastPos = bot.entity.position.clone();
     let stallTicks = 0;
 
     const onAbort = () => {
       cleanup();
-      bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+      if (stillCurrentWalk()) {
+        bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+      }
       reject(new Error("Aborted"));
     };
     signal.addEventListener("abort", onAbort, { once: true });
 
     const timeout = setTimeout(() => {
       cleanup();
-      bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+      if (stillCurrentWalk()) {
+        bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+      }
       reject(new Error("Navigation timed out"));
     }, timeoutMs);
 
     const stallCheck = setInterval(() => {
+      if (!stillCurrentWalk()) {
+        cleanup();
+        reject(new Error("Navigation interrupted after movement changed hands."));
+        return;
+      }
       const moved = bot.entity.position.distanceTo(lastPos);
       if (moved < 0.3) {
         stallTicks++;
         if (stallTicks >= 5) {
           cleanup();
-          bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+          if (stillCurrentWalk()) {
+            bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+          }
           reject(new Error("Stuck"));
         }
       } else {
@@ -159,13 +183,20 @@ async function digWithSignal(bot: Bot, block: any, signal: AbortSignal): Promise
   if (signal.aborted) {
     throw new Error("Aborted");
   }
+  if (!ownsCurrentNavigation(bot)) {
+    throw new Error("Navigation interrupted after movement changed hands.");
+  }
+  const digGen = getNavGeneration(bot);
+  const stillCurrentDig = () => getNavGeneration(bot) === digGen && ownsCurrentNavigation(bot);
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       signal.removeEventListener("abort", onAbort);
-      try {
-        bot.stopDigging?.();
-      } catch {
-        /* wasn't digging */
+      if (stillCurrentDig()) {
+        try {
+          bot.stopDigging?.();
+        } catch {
+          /* wasn't digging */
+        }
       }
       reject(new Error("Aborted"));
     };
@@ -213,9 +244,11 @@ export async function gatherMaterials(
     bot.pathfinder.setMovements(moves);
   }
 
+  const interrupted = () => signal.aborted || !ownsCurrentNavigation(bot);
+
   // --- Phase 1: Mine raw materials ---
   for (const [item] of Object.entries(needed)) {
-    if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+    if (interrupted()) return { success: false, message: "Gathering interrupted." };
 
     const mineTargets = MINE_SOURCES[item];
     if (!mineTargets) continue;
@@ -225,7 +258,7 @@ export async function gatherMaterials(
 
     onProgress(`Mining ${remaining}x ${item}...`, gathered / totalNeeded);
 
-    for (let i = 0; i < remaining + 5 && deficit(item) > 0 && !signal.aborted; i++) {
+    for (let i = 0; i < remaining + 5 && deficit(item) > 0 && !interrupted(); i++) {
       const block = bot.findBlock({
         matching: (b) => mineTargets.includes(b.name),
         maxDistance: 64,
@@ -235,6 +268,7 @@ export async function gatherMaterials(
       }
 
       try {
+        if (interrupted()) return { success: false, message: "Gathering interrupted." };
         setMoves();
         await safeGotoWithSignal(
           bot,
@@ -242,24 +276,25 @@ export async function gatherMaterials(
           signal,
         );
         await digWithSignal(bot, block, signal);
-        if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+        if (interrupted()) return { success: false, message: "Gathering interrupted." };
         gathered++;
         // Walk over the drop — digging alone leaves the item on the ground
         await new Promise((r) => setTimeout(r, 400));
-        if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+        if (interrupted()) return { success: false, message: "Gathering interrupted." };
         await collectNearbyDrops(bot, 6, 5000, {
           signal,
           walk: (goal) => safeGotoWithSignal(bot, goal, signal, 6000),
         });
-        if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+        if (interrupted()) return { success: false, message: "Gathering interrupted." };
         onProgress(`Mined ${item} (${countItem(bot, item)}/${needed[item]})`, gathered / totalNeeded);
       } catch {
+        if (interrupted()) return { success: false, message: "Gathering interrupted." };
         // Failed to reach or mine, try next block
         continue;
       }
     }
 
-    if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+    if (interrupted()) return { success: false, message: "Gathering interrupted." };
     if (deficit(item) > 0) {
       return { success: false, message: `Could only get ${countItem(bot, item)}/${needed[item]} ${item}.` };
     }
@@ -270,13 +305,13 @@ export async function gatherMaterials(
   const craftOrder = resolveCraftOrder(needed, bot);
 
   for (const { item, craftCount } of craftOrder) {
-    if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+    if (interrupted()) return { success: false, message: "Gathering interrupted." };
     if (countItem(bot, item) >= (needed[item] || 0)) continue;
 
     onProgress(`Crafting ${item}...`, gathered / totalNeeded);
 
     const ok = await craftItem(bot, item, craftCount, signal);
-    if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+    if (interrupted()) return { success: false, message: "Gathering interrupted." };
     if (!ok) {
       return { success: false, message: `Failed to craft ${item}. Missing materials or no crafting table.` };
     }
@@ -285,7 +320,7 @@ export async function gatherMaterials(
   }
 
   // Final check
-  if (signal.aborted) return { success: false, message: "Gathering interrupted." };
+  if (interrupted()) return { success: false, message: "Gathering interrupted." };
   for (const [item, count] of Object.entries(needed)) {
     if (countItem(bot, item) < count) {
       return { success: false, message: `Still missing ${item}: have ${countItem(bot, item)}, need ${count}.` };
@@ -329,7 +364,8 @@ function resolveCraftOrder(needed: Record<string, number>, bot: Bot): Array<{ it
 
 /** Craft an item, handling crafting table placement. */
 async function craftItem(bot: Bot, itemName: string, count: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return false;
+  const interrupted = () => signal.aborted || !ownsCurrentNavigation(bot);
+  if (interrupted()) return false;
   const mcData = mcDataLoader(bot.version);
   const mcItem = mcData.itemsByName[itemName];
   if (!mcItem) return false;
@@ -351,8 +387,9 @@ async function craftItem(bot: Bot, itemName: string, count: number, signal: Abor
   if (!recipe) {
     const tableItem = bot.inventory.items().find((i) => i.name === "crafting_table");
     if (tableItem) {
+      if (interrupted()) return false;
       await bot.equip(tableItem, "hand");
-      if (signal.aborted) return false;
+      if (interrupted()) return false;
       const pos = bot.entity.position.floored();
       const below = bot.blockAt(pos.offset(1, -1, 0));
       if (below && below.name !== "air") {
@@ -360,13 +397,14 @@ async function craftItem(bot: Bot, itemName: string, count: number, signal: Abor
         if (aboveRef && aboveRef.name === "air") {
           try {
             const { Vec3 } = await import("vec3");
-            if (signal.aborted) return false;
+            if (interrupted()) return false;
             await bot.placeBlock(below, new Vec3(0, 1, 0));
           } catch {
             /* placement failed */
           }
         }
       }
+      if (interrupted()) return false;
       table = bot.findBlock({
         matching: (b) => b.name === "crafting_table",
         maxDistance: 8,
@@ -377,10 +415,11 @@ async function craftItem(bot: Bot, itemName: string, count: number, signal: Abor
     }
   }
 
-  if (!recipe || signal.aborted) return false;
+  if (!recipe || interrupted()) return false;
 
   // Navigate to table if needed
   if (table) {
+    if (interrupted()) return false;
     const moves = baseMoves(bot);
     moves.canDig = false;
     bot.pathfinder.setMovements(moves);
@@ -395,7 +434,7 @@ async function craftItem(bot: Bot, itemName: string, count: number, signal: Abor
     }
   }
 
-  if (signal.aborted) return false;
+  if (interrupted()) return false;
 
   try {
     await bot.craft(recipe, count, table || undefined);

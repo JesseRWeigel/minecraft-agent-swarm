@@ -639,3 +639,111 @@ test("qualification: a completed material dig cannot let Phase 2 reclaim newer m
   assert.equal(executeCalls, 0);
   assert.equal(getNavGeneration(bot), generation);
 });
+
+test("gatherMaterials: stops retrying additional blocks and leaves a newer owner's goal/dig intact after takeover", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const walkStarted = deferred();
+  let finishFirstGoto!: (err?: Error) => void;
+  let takenOver = false;
+  let gotoCallsAfterTakeover = 0;
+  let setMovementsAfterTakeover = 0;
+  let goalsClearedAfterTakeover = 0;
+
+  const { bot } = createMockBot({
+    findBlock: () => ({ name: "oak_log", position: new Vec3(6, 64, 0) }),
+    pathfinder: {
+      setMovements: () => {
+        if (takenOver) setMovementsAfterTakeover++;
+      },
+      goto: () => {
+        if (takenOver) {
+          gotoCallsAfterTakeover++;
+          return Promise.reject(new Error("Path was stopped"));
+        }
+        walkStarted.resolve();
+        return new Promise<void>((_, reject) => {
+          finishFirstGoto = (err?: Error) => reject(err ?? new Error("Path was stopped"));
+        });
+      },
+      setGoal: (goal: unknown) => {
+        if (takenOver && goal === null) goalsClearedAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+  });
+
+  const running = runSkill(
+    bot,
+    {
+      name: "gather_takeover_fence",
+      description: "Needs two logs while flee takes over during first walk",
+      params: {},
+      estimateMaterials: () => ({ oak_log: 2 }),
+      execute: async () => ({ success: true, message: "unreachable" }),
+    },
+    {},
+  );
+
+  await walkStarted.promise;
+  // Reactive flee claims movement while safeGotoWithSignal's 15s timeout and 1s stallCheck are armed.
+  takenOver = true;
+  bumpNavGeneration(bot);
+  const fleeGen = getNavGeneration(bot);
+
+  // Advance timers past the 5s stall detector and 15s walk timeout before the old goto settles.
+  t.mock.timers.tick(16_000);
+  finishFirstGoto(new Error("Path was stopped"));
+
+  const outcome = await running;
+  assert.match(outcome, /interrupt/i);
+  assert.equal(goalsClearedAfterTakeover, 0, "superseded safeGotoWithSignal must not clear the newer owner's goal");
+  assert.equal(setMovementsAfterTakeover, 0, "superseded gatherMaterials must not overwrite movements on retry");
+  assert.equal(gotoCallsAfterTakeover, 0, "superseded gatherMaterials must not launch retry walks after takeover");
+  assert.equal(getNavGeneration(bot), fleeGen);
+});
+
+test("gatherMaterials: craftItem does not place a crafting table or walk after movement changes hands during equip", async () => {
+  const equipping = deferred();
+  const releaseEquip = deferred();
+  let placementsAfterTakeover = 0;
+  let takenOver = false;
+
+  const { bot } = createMockBot({
+    items: [
+      { name: "crafting_table", count: 1 },
+      { name: "oak_planks", count: 8 },
+    ],
+    equip: () => {
+      equipping.resolve();
+      return releaseEquip.promise;
+    },
+    blockAt: ({ y }: Vec3) => ({ name: y === 63 ? "stone" : "air" }),
+    placeBlock: async () => {
+      if (takenOver) placementsAfterTakeover++;
+    },
+  });
+
+  const running = runSkill(
+    bot,
+    {
+      name: "craft_takeover_fence",
+      description: "Crafts chest when movement changes hands mid-equip",
+      params: {},
+      estimateMaterials: () => ({ chest: 1 }),
+      execute: async () => ({ success: true, message: "unreachable" }),
+    },
+    {},
+  );
+
+  await equipping.promise;
+  takenOver = true;
+  bumpNavGeneration(bot);
+  const fleeGen = getNavGeneration(bot);
+  releaseEquip.resolve();
+
+  const outcome = await running;
+  assert.equal(placementsAfterTakeover, 0, "superseded craftItem must not place a crafting table after takeover");
+  assert.match(outcome, /interrupt/i);
+  assert.equal(getNavGeneration(bot), fleeGen);
+});
