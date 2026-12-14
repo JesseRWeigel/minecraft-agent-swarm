@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Vec3 } from "vec3";
 import { getBotMemoryStore, getAllMemoryStores } from "./memory-registry.js";
 import type { Bot } from "mineflayer";
@@ -572,6 +573,42 @@ export function getNavGeneration(bot: Bot): number {
   return navGeneration.get(bot) ?? 0;
 }
 
+interface NavigationScope {
+  bot: Bot;
+  generation: number;
+}
+
+const navigationScope = new AsyncLocalStorage<NavigationScope>();
+
+export const captureNavigationScope = (bot: Bot): NavigationScope => ({ bot, generation: getNavGeneration(bot) });
+
+export function withNavigationScope<T>(scope: NavigationScope, run: () => T): T {
+  return navigationScope.run(scope, run);
+}
+
+export function ownsNavigation(scope: NavigationScope): boolean {
+  return getNavGeneration(scope.bot) === scope.generation && !drownRescueActive(scope.bot);
+}
+
+export function inheritedNavigationScope(bot: Bot): NavigationScope | undefined {
+  const scope = navigationScope.getStore();
+  return scope?.bot === bot ? scope : undefined;
+}
+
+export function ownsCurrentNavigation(bot: Bot): boolean {
+  const scope = navigationScope.getStore();
+  return scope?.bot === bot ? ownsNavigation(scope) : !drownRescueActive(bot);
+}
+
+// Update only the caller's own scope, synchronously with starting its new walk.
+export function advanceOwnedNavigation(bot: Bot): boolean {
+  const scope = navigationScope.getStore();
+  if (scope?.bot === bot && !ownsNavigation(scope)) return false;
+  bumpNavGeneration(bot);
+  if (scope?.bot === bot) scope.generation = getNavGeneration(bot);
+  return true;
+}
+
 /**
  * Wraps pathfinder.goto with a timeout and stall detection.
  * - Times out after `timeoutMs` (default 15s)
@@ -581,6 +618,7 @@ export function getNavGeneration(bot: Bot): number {
  * - `stallStartDelayMs`: grace period before stall detection activates (use when thinkTimeout is high)
  */
 export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStartDelayMs = 0): Promise<void> {
+  if (!advanceOwnedNavigation(bot)) throw new Error("Navigation interrupted after movement changed hands.");
   // Run 684: hungry bots walk instead of sprinting (baseMoves), about 30%
   // slower, and every walk budget was sized for a sprint: walk timeouts went
   // 93 -> 136 in the hour and skill completions 50 -> 29. The budget follows
@@ -620,7 +658,6 @@ export async function safeGoto(bot: Bot, goal: any, timeoutMs = 15000, stallStar
     // cancelling the new walk, which then retried too: 324 'interrupted
     // externally' lines for Blade in one hour while it stepped through the
     // stash chests, and every farm walk in the same boat.
-    bumpNavGeneration(bot);
     trackPaths(bot);
     const genAtStart = getNavGeneration(bot);
     const stillCurrent = () => getNavGeneration(bot) === genAtStart;

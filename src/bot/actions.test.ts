@@ -772,3 +772,129 @@ test("give_item: does not touch controls or launch a drop-reclaim walk after mov
   assert.deepEqual(controlEventsAfterTakeover, [], "superseded give_item must not mutate control states after handoff");
   assert.equal(gotoAfterTakeover, 0, "superseded give_item must not launch a drop-reclaim walk after handoff");
 });
+
+test("gather_wood completes its own approach before digging", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const trunk = new Vec3(12, 64, 0);
+  let digs = 0;
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    game: { dimension: "minecraft:overworld" },
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    findBlocks: () => [trunk],
+    blockAt: (p: Vec3) => ({
+      name: p.equals(trunk) && digs === 0 ? "oak_log" : p.equals(trunk.offset(0, -1, 0)) ? "dirt" : "air",
+      position: p,
+      boundingBox: p.y === 63 ? "block" : "empty",
+    }),
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+      goto: async () => {
+        bot.entity.position = trunk.offset(-2, 0, 0);
+      },
+    },
+    dig: async () => {
+      digs++;
+    },
+  });
+  const gathering = executeAction(bot, "gather_wood", { count: 1 });
+  for (let i = 0; i < 5; i++) {
+    for (let j = 0; j < 20; j++) await Promise.resolve();
+    t.mock.timers.tick(600);
+  }
+  const result = await gathering;
+  assert.equal(digs, 1, result);
+  assert.equal(bot.pathfinder.thinkTimeout, 5000);
+});
+
+test("give_item completes its own approach before tossing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const items = [{ name: "diamond", type: 264, count: 2 }];
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    items,
+    players: { Forge: { entity: { position: new Vec3(6, 64, 0) } } },
+    lookAt: async () => {},
+    toss: async (_type: number, _meta: number | null, amount: number) => {
+      items[0].count -= amount;
+    },
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+      goto: async () => {
+        bot.entity.position = new Vec3(5, 64, 0);
+      },
+    },
+  });
+  const giving = executeAction(bot, "give_item", { to: "Forge", item: "diamond", count: 1 });
+  for (let i = 0; i < 5; i++) {
+    for (let j = 0; j < 20; j++) await Promise.resolve();
+    t.mock.timers.tick(1200);
+  }
+  assert.match(await giving, /delivery confirmed/);
+  assert.equal(items[0].count, 1);
+});
+
+test("gather_wood does not plant when its equip finishes after another owner takes over", async () => {
+  const soil = new Vec3(3, 63, 0);
+  let markEquipping!: () => void;
+  let finishEquip!: () => void;
+  const equipping = new Promise<void>((resolve) => {
+    markEquipping = resolve;
+  });
+  const equip = new Promise<void>((resolve) => {
+    finishEquip = resolve;
+  });
+  let searches = 0;
+  let placements = 0;
+  const bot = mockBot({
+    registry: r15Registry,
+    version: "1.21.4",
+    oxygenLevel: 20,
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), yaw: 0, onGround: true },
+    items: [{ name: "oak_sapling", type: 1, count: 1 }],
+    findBlocks: () => (searches++ === 0 ? [] : [soil]),
+    blockAt: (p: Vec3) => ({ name: p.equals(soil) ? "grass_block" : "air", position: p }),
+    on: () => {},
+    removeListener: () => {},
+    setControlState: () => {},
+    pathfinder: {
+      setMovements: () => {},
+      setGoal: () => {},
+      stop: () => {},
+      thinkTimeout: 5000,
+      goto: async () => {
+        bot.entity.position = soil.offset(0, 1, 0);
+      },
+    },
+    equip: () => {
+      markEquipping();
+      return equip;
+    },
+    placeBlock: async () => {
+      placements++;
+    },
+  });
+  const result = executeAction(bot, "gather_wood", {});
+  assert.equal(await Promise.race([equipping.then(() => "equip"), result]), "equip");
+  bumpNavGeneration(bot);
+  finishEquip();
+  await result;
+  assert.equal(placements, 0);
+});

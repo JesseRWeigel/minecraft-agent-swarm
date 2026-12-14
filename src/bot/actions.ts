@@ -47,8 +47,10 @@ import {
   safeGoto,
   collectNearbyDrops,
   bumpNavGeneration,
-  drownRescueActive,
-  getNavGeneration,
+  captureNavigationScope,
+  ownsCurrentNavigation,
+  ownsNavigation,
+  withNavigationScope,
   headUnderWater,
 } from "./navigation.js";
 /** Re-exported navigation helpers used by actions and skill implementations. */
@@ -96,14 +98,14 @@ export async function executeAction(
   // the interrupted skill walk retried against the flee's goal in a 1s-cadence
   // tug-of-war (2,750 retry lines in one 2h run).
   bumpNavGeneration(bot);
-  const actionGen = getNavGeneration(bot);
+  const navScope = captureNavigationScope(bot);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<string>((resolve) => {
     timer = setTimeout(() => {
       // Only stop pathfinder/digging when this action still owns movement; a
       // reactive flee, drown rescue, or chat command may have already taken over.
-      if (getNavGeneration(bot) === actionGen && !drownRescueActive(bot)) {
+      if (ownsNavigation(navScope)) {
         bumpNavGeneration(bot);
         try {
           bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
@@ -138,20 +140,22 @@ export async function executeAction(
       }
     };
     const winner = await Promise.race([
-      executeActionInner(
-        bot,
-        action,
-        params,
-        (observed) => {
-          observation = observed;
-        },
-        session && action === "deposit_stash"
-          ? (entry) => {
-              if (isSingleChest(entry) && (deposits.size < 36 || deposits.has(entry.item))) {
-                deposits.set(entry.item, entry);
+      withNavigationScope(navScope, () =>
+        executeActionInner(
+          bot,
+          action,
+          params,
+          (observed) => {
+            observation = observed;
+          },
+          session && action === "deposit_stash"
+            ? (entry) => {
+                if (isSingleChest(entry) && (deposits.size < 36 || deposits.has(entry.item))) {
+                  deposits.set(entry.item, entry);
+                }
               }
-            }
-          : undefined,
+            : undefined,
+        ),
       ).then((result) => ({
         result,
         observation,
@@ -417,8 +421,7 @@ async function executeRegisteredSkill(
 const WOOD_LEASH_RADIUS = 200;
 
 async function gatherWood(bot: Bot, count: number): Promise<string> {
-  const genAtStart = getNavGeneration(bot);
-  const ownsMovement = () => getNavGeneration(bot) === genAtStart && !drownRescueActive(bot);
+  const ownsMovement = () => ownsCurrentNavigation(bot);
   // Use shared LOG_TYPES so pale_oak_log (MC 1.21.4) and future wood types are included
   const logTypes = LOG_TYPES as readonly string[];
 
@@ -466,7 +469,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
         count: 16,
       });
       for (const spot of spots) {
-        if (planted >= 3 || !bot.inventory.items().some((i) => i.name.endsWith("_sapling"))) break;
+        if (!ownsMovement() || planted >= 3 || !bot.inventory.items().some((i) => i.name.endsWith("_sapling"))) break;
         const above = bot.blockAt(spot.offset(0, 1, 0));
         if (!above || above.name !== "air") continue;
         // OPEN SKY required: seven saplings sat growthless for hours under
@@ -484,10 +487,12 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
         try {
           const ground = bot.blockAt(spot);
           if (!ground) continue;
-          await bot.pathfinder.goto(new goals.GoalNear(spot.x, spot.y + 1, spot.z, 2));
+          await safeGoto(bot, new goals.GoalNear(spot.x, spot.y + 1, spot.z, 2));
+          if (!ownsMovement()) break;
           const s = bot.inventory.items().find((i) => i.name.endsWith("_sapling"));
           if (!s) break;
           await bot.equip(s, "hand");
+          if (!ownsMovement()) break;
           await bot.placeBlock(ground, new Vec3(0, 1, 0));
           planted++;
         } catch {
@@ -655,7 +660,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
           });
         }
         if (!ownsMovement()) break;
-        await digSafe(bot, log);
+        await digSafe(bot, log, ownsMovement);
         gathered++;
         // Fell the WHOLE trunk, not just one block: logs above float (classic
         // Minecraft) and their drops rain down the cleared column to walkable
@@ -667,7 +672,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
         // remnants are exactly what poisons the finder (see count comment above).
         while (ownsMovement() && above && (logTypes as readonly string[]).includes(above.name) && felled < 12) {
           try {
-            await digSafe(bot, above);
+            await digSafe(bot, above, ownsMovement);
             felled++;
           } catch {
             break; // out of dig reach — the rest of the trunk stays
@@ -761,13 +766,13 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
 
         let floater = bot.blockAt(fpos);
         let felled = 0;
-        while (floater && (logTypes as readonly string[]).includes(floater.name) && felled < 12) {
-          await digSafe(bot, floater);
+        while (ownsMovement() && floater && (logTypes as readonly string[]).includes(floater.name) && felled < 12) {
+          await digSafe(bot, floater, ownsMovement);
           gathered++;
           felled++;
           floater = bot.blockAt(fpos.offset(0, felled, 0));
         }
-        if (felled > 0) {
+        if (ownsMovement() && felled > 0) {
           console.log(`[GatherDebug] salvaged ${felled} floating logs at (${fpos.x},${fpos.y},${fpos.z})`);
 
           // Come down deliberately. Towering leaves the bot standing on a 1x1
@@ -779,7 +784,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
             await safeGoto(bot, new goals.GoalY(Math.floor(groundY)), 10000).catch(() => {});
           }
 
-          await collectNearbyDrops(bot, 6);
+          if (ownsMovement()) await collectNearbyDrops(bot, 6);
         }
       } catch {
         continue;
@@ -803,6 +808,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
   // deforests the area and wood trips range ever farther. Saplings drop from
   // the leaf decay of the trees just chopped (collected above).
   const replanted = await replantSaplings(bot, chopSpots);
+  if (!ownsMovement()) return "Wood gathering interrupted after movement changed hands.";
 
   // Name the gate whenever a gather comes back empty. "pathfinding failed" is
   // only true when skip.approach dominates; a high notLog or floating count
@@ -838,6 +844,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
       /* stash empty or unreachable — scatterSaplings will no-op below */
     }
   }
+  if (!ownsMovement()) return "Wood gathering interrupted after movement changed hands.";
   const seeded = await scatterSaplings(bot, 4);
   if (seeded > 0)
     return `Couldn't reach any trees, so planted ${seeded} sapling${seeded > 1 ? "s" : ""} on open ground instead — they'll grow. Do other work and gather later.`;
@@ -856,6 +863,7 @@ async function replantSaplings(bot: Bot, chopSpots: Vec3[]): Promise<number> {
   let planted = 0;
 
   for (const spot of chopSpots) {
+    if (!ownsCurrentNavigation(bot)) break;
     if (sapling.count <= 0) {
       const next = bot.inventory.items().find((i) => i.name.endsWith("_sapling"));
       if (!next) break;
@@ -873,7 +881,9 @@ async function replantSaplings(bot: Bot, chopSpots: Vec3[]): Promise<number> {
       if (bot.entity.position.distanceTo(spot) > 4) {
         await safeGoto(bot, new goals.GoalNear(spot.x, spot.y, spot.z, 3), 8000);
       }
+      if (!ownsCurrentNavigation(bot)) break;
       await bot.equip(sapling, "hand");
+      if (!ownsCurrentNavigation(bot)) break;
       await bot.placeBlock(ground, new Vec3(0, 1, 0));
       planted++;
       sapling = { ...sapling, count: sapling.count - 1 } as typeof sapling;
@@ -887,7 +897,7 @@ async function replantSaplings(bot: Bot, chopSpots: Vec3[]): Promise<number> {
   // pathfinder can't enter — the forest "regrew" three times and starved the
   // team anyway. Scatter a few extra saplings on OPEN grass with clearance so
   // the next generation grows spaced and reachable.
-  planted += await scatterSaplings(bot, 4);
+  if (ownsCurrentNavigation(bot)) planted += await scatterSaplings(bot, 4);
   return planted;
 }
 
@@ -926,7 +936,7 @@ async function scatterSaplings(bot: Bot, max: number): Promise<number> {
   let planted = 0;
   const plantedAt: Vec3[] = [];
   for (const g of grounds) {
-    if (planted >= max) break;
+    if (!ownsCurrentNavigation(bot) || planted >= max) break;
     const above = bot.blockAt(g.offset(0, 1, 0));
     if (!above || above.name !== "air") continue;
     if (!isClearAround(g.offset(0, 1, 0))) continue;
@@ -939,7 +949,9 @@ async function scatterSaplings(bot: Bot, max: number): Promise<number> {
       if (!ground) continue;
       sapling = bot.inventory.items().find((i) => i.name.endsWith("_sapling"));
       if (!sapling) break;
+      if (!ownsCurrentNavigation(bot)) break;
       await bot.equip(sapling, "hand");
+      if (!ownsCurrentNavigation(bot)) break;
       await bot.placeBlock(ground, new Vec3(0, 1, 0));
       planted++;
       plantedAt.push(g.clone());
@@ -1006,7 +1018,11 @@ export function blockMatcher(blockType: string): { match: (name: string) => bool
  *  bot can't quite reach, a server hiccup) otherwise blocks the brain until the
  *  150s action watchdog fires. mine_block was the top residual watchdog trip
  *  (8 in 11h) from exactly this; stopDigging + reject lets it fail fast. */
-async function digSafe(bot: Bot, block: import("prismarine-block").Block): Promise<void> {
+async function digSafe(
+  bot: Bot,
+  block: import("prismarine-block").Block,
+  ownsDig: () => boolean = () => true,
+): Promise<void> {
   // Run 829: Forge's two gold digs with an iron pickaxe both ended "dig
   // timeout" at (307, 59, -330), below the water line. Digging in water is
   // five times slower and off the ground five times again, so a 0.75 s block
@@ -1026,7 +1042,7 @@ async function digSafe(bot: Bot, block: import("prismarine-block").Block): Promi
       new Promise<void>((_, rej) => {
         timer = setTimeout(() => {
           try {
-            bot.stopDigging();
+            if (ownsDig()) bot.stopDigging();
           } catch {
             /* wasn't digging */
           }
@@ -1338,8 +1354,7 @@ export function snapToStandable(bot: Bot, x: number, y: number, z: number): numb
  */
 async function giveItem(bot: Bot, to: string, itemName: string, count: number): Promise<string> {
   if (!to) return "give_item needs a 'to' param (teammate name).";
-  const genAtStart = getNavGeneration(bot);
-  const ownsMovement = () => getNavGeneration(bot) === genAtStart && !drownRescueActive(bot);
+  const ownsMovement = () => ownsCurrentNavigation(bot);
   if (!itemName) return "give_item needs an 'item' param.";
 
   const item = bot.inventory.items().find((i) => i.name === itemName || i.name.includes(itemName));
@@ -1439,8 +1454,8 @@ async function giveItem(bot: Bot, to: string, itemName: string, count: number): 
     // back, while the return string said "took the items back". Sweep
     // wider, then count.
     const { collectNearbyDrops, shedJunk } = await import("./navigation.js");
-    await shedJunk(bot, 2).catch(() => {});
-    await collectNearbyDrops(bot, 8, 8000).catch(() => {});
+    if (ownsMovement()) await shedJunk(bot, 2).catch(() => {});
+    if (ownsMovement()) await collectNearbyDrops(bot, 8, 8000).catch(() => {});
     const reclaimed = countMine() - (beforeToss - toGive);
     if (reclaimed >= toGive) {
       return `Tossed ${toGive}x ${item.name} toward ${to} but they didn't catch it — took the items back into my own pack to retry later.`;

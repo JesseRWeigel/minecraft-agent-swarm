@@ -192,8 +192,9 @@ export const tradeWithVillagerSkill: Skill = {
     // march's goal the instant it was set. The races are gone; withdraws
     // budget themselves. Kill any leftover goal before the march anyway.
     {
-      const { bumpNavGeneration } = await import("../bot/navigation.js");
-      bumpNavGeneration(bot);
+      const { advanceOwnedNavigation } = await import("../bot/navigation.js");
+      if (!advanceOwnedNavigation(bot))
+        return { success: false, message: "Trading interrupted after movement changed hands." };
       try {
         bot.pathfinder.setGoal(null);
       } catch {

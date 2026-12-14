@@ -10,7 +10,7 @@ import { Vec3 } from "vec3";
 import { executeAction } from "../bot/actions.js";
 import { BotBrain } from "../bot/brain.js";
 import type { BotMemoryStore, SkillAttempt } from "../bot/memory.js";
-import { bumpNavGeneration, collectNearbyDrops, getNavGeneration } from "../bot/navigation.js";
+import { bumpNavGeneration, collectNearbyDrops, getNavGeneration, safeGoto } from "../bot/navigation.js";
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
 import {
   abortActiveSkill,
@@ -533,3 +533,34 @@ test("runSkill: hard watchdog frees the skill slot without resetting a newer mov
   assert.equal(goalsClearedAfterTakeover, 0, "expired skill watchdog must not clear the newer owner's pathfinder goal");
   assert.equal(digsStoppedAfterTakeover, 0, "expired skill watchdog must not stop the newer owner's dig");
 });
+
+for (const replacement of [false, true]) {
+  test(`runSkill: watchdog ${replacement ? "leaves an independent walk alone" : "still owns cleanup after its own walk"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const beganWork = deferred();
+    const { bot, getGoalsCleared, getDigsStopped } = createMockBot({ on: () => {}, removeListener: () => {} });
+    const goal = { isEnd: () => false, heuristic: () => 0 };
+    const skill: Skill = {
+      name: "walk_then_hang",
+      description: "Models a walk followed by work waiting on a server response",
+      params: {},
+      timeoutMs: 250,
+      estimateMaterials: () => ({}),
+      execute: async () => {
+        await safeGoto(bot, goal);
+        beganWork.resolve();
+        return await new Promise(() => {});
+      },
+    };
+
+    const running = runSkill(bot, skill, {});
+    await beganWork.promise;
+    if (replacement) await safeGoto(bot, goal);
+    const clearBefore = getGoalsCleared();
+    const stopsBefore = getDigsStopped();
+    t.mock.timers.tick(250);
+    assert.match(await running, /timed out/);
+    assert.equal(getGoalsCleared() - clearBefore, replacement ? 0 : 1);
+    assert.equal(getDigsStopped() - stopsBefore, replacement ? 0 : 1);
+  });
+}
