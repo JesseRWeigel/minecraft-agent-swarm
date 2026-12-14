@@ -4,7 +4,7 @@ import { Vec3 } from "vec3";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
 import mcDataLoader from "minecraft-data";
-import { safeGoto } from "../bot/navigation.js";
+import { holdNavigationItem, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 
 /**
  * brew_potion: earn Local Brewery by brewing one potion at a stand by the
@@ -34,11 +34,6 @@ export interface BrewStock {
   filledBottles: number;
 }
 
-/**
- * What is still missing before a brew can start. An empty list means go.
- * The stand costs a rod unless one is already placed or held; the fuel
- * costs a rod unless powder is already in hand.
- */
 export function brewShortfall(s: BrewStock): string[] {
   const missing: string[] = [];
   const rodsForStand = s.standPlaced || s.standHeld ? 0 : 1;
@@ -54,6 +49,28 @@ function count(bot: Bot, name: string): number {
     .items()
     .filter((i) => i.name === name)
     .reduce((s, i) => s + i.count, 0);
+}
+
+function sleepWhileOwned(bot: Bot, signal: AbortSignal, totalMs: number): Promise<boolean> {
+  if (signal.aborted || !ownsCurrentNavigation(bot)) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(watcher);
+      signal.removeEventListener("abort", onAbort);
+      resolve(ok && !signal.aborted && ownsCurrentNavigation(bot));
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), totalMs);
+    const watcher = setInterval(() => {
+      if (signal.aborted || !ownsCurrentNavigation(bot)) finish(false);
+    }, 100);
+    watcher.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function craftOne(bot: Bot, want: string, table: ReturnType<Bot["findBlock"]>): Promise<boolean> {
@@ -87,27 +104,33 @@ export const brewPotionSkill: Skill = {
   },
 
   async execute(bot, _params, signal, onProgress): Promise<SkillResult> {
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "Brewing yielded after movement changed hands." };
+    }
     const step = (message: string, progress: number) =>
       onProgress({ skillName: "brew_potion", phase: "Brewing", progress, message, active: true });
     const { withdrawStash } = await import("./stash.js");
     const { STASH_POS } = await import("../bot/role.js");
     const take = async (name: string, n: number) => {
-      if (count(bot, name) >= n) return;
+      if (signal.aborted || !ownsCurrentNavigation(bot) || count(bot, name) >= n) return;
       await withdrawStash(bot, STASH_POS, name, n - count(bot, name), 40_000).catch(() => {});
     };
 
     step("Gathering rods, stone, sugar and bottles from the stash...", 0.1);
     const placedStand = () => bot.findBlock({ matching: (b) => b.name === "brewing_stand", maxDistance: 24 });
-    // Banked parts from an earlier attempt come first.
     if (!placedStand()) await take("brewing_stand", 1);
     await take("blaze_powder", 1);
     const rodsNeeded =
       (placedStand() || count(bot, "brewing_stand") > 0 ? 0 : 1) + (count(bot, "blaze_powder") > 0 ? 0 : 1);
     if (rodsNeeded > 0) await take("blaze_rod", rodsNeeded);
-    await take("cobblestone", 3);
-    await take("sugar_cane", 1);
-    await take("glass_bottle", 3);
-    if (count(bot, "glass_bottle") === 0) await take("potion", 3);
+    if (!placedStand() && count(bot, "brewing_stand") === 0) await take("cobblestone", 3);
+    if (count(bot, "sugar") < 1) await take("sugar", 1);
+    if (count(bot, "sugar") + count(bot, "sugar_cane") < 1) await take("sugar_cane", 1);
+    if (count(bot, "glass_bottle") + count(bot, "potion") < 3) await take("glass_bottle", 3);
+    if (count(bot, "glass_bottle") === 0 && count(bot, "potion") === 0) await take("potion", 3);
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "Brewing yielded after movement changed hands." };
+    }
     if (signal.aborted) return { success: false, message: "Brewing aborted." };
 
     const stock: BrewStock = {
@@ -129,6 +152,9 @@ export const brewPotionSkill: Skill = {
     // 2x2 crafts first: powder and sugar need no table.
     if (count(bot, "blaze_powder") === 0) await craftOne(bot, "blaze_powder", null);
     if (count(bot, "sugar") === 0) await craftOne(bot, "sugar", null);
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "Brewing yielded after movement changed hands." };
+    }
 
     // The stand is a 3x3 recipe.
     if (!placedStand() && count(bot, "brewing_stand") === 0) {
@@ -138,6 +164,9 @@ export const brewPotionSkill: Skill = {
       await safeGoto(bot, new goals.GoalNear(table.position.x, table.position.y, table.position.z, 2), 20_000).catch(
         () => {},
       );
+      if (!ownsCurrentNavigation(bot)) {
+        return { success: false, message: "Brewing yielded after movement changed hands." };
+      }
       if (!(await craftOne(bot, "brewing_stand", table))) {
         return { success: false, message: "Couldn't craft the brewing stand (blaze rod + 3 cobblestone at a table)." };
       }
@@ -147,9 +176,6 @@ export const brewPotionSkill: Skill = {
     let water: ReturnType<Bot["findBlock"]> = null;
     if (count(bot, "glass_bottle") > 0) {
       step("Filling bottles at the water...", 0.45);
-      // Run 847: both waters Mason chose were covered, (252, 62, -319) under
-      // stone and (303, 54, -315) in a cave, so the fill ray met rock first.
-      // A probe filled 8 of 8 bottles at an open source. Take open water only.
       water =
         bot
           .findBlocks({ matching: (b) => b.name === "water" && (b.metadata ?? 0) === 0, maxDistance: 32, count: 64 })
@@ -162,24 +188,37 @@ export const brewPotionSkill: Skill = {
           new goals.GoalNear(water.position.x, water.position.y + 1, water.position.z, 3),
           25_000,
         ).catch(() => {});
-        for (let i = 0; i < 3 && count(bot, "glass_bottle") > 0 && !signal.aborted; i++) {
+        if (!ownsCurrentNavigation(bot)) {
+          return { success: false, message: "Brewing yielded after movement changed hands." };
+        }
+        for (let i = 0; i < 3 && count(bot, "glass_bottle") > 0 && !signal.aborted && ownsCurrentNavigation(bot); i++) {
           const bottle = bot.inventory.items().find((it) => it.name === "glass_bottle");
           if (!bottle) break;
           await bot.equip(bottle, "hand").catch(() => {});
+          if (!ownsCurrentNavigation(bot)) break;
           await bot.lookAt(water.position.offset(0.5, 0.9, 0.5), true).catch(() => {});
-          bot.activateItem();
-          await new Promise((r) => setTimeout(r, 500));
+          if (!ownsCurrentNavigation(bot)) break;
+          const releaseBottle = holdNavigationItem(bot);
+          try {
+            if (!(await sleepWhileOwned(bot, signal, 500))) break;
+          } finally {
+            releaseBottle();
+          }
+        }
+        if (!ownsCurrentNavigation(bot)) {
+          return { success: false, message: "Brewing yielded after movement changed hands." };
         }
       }
       console.log(
         `[Brew] ${bot.username}: water ${water ? `at ${water.position} (${water.position.distanceTo(bot.entity.position).toFixed(1)} away)` : "not found within 32"}; bottles filled -> potion ${count(bot, "potion")}, empty ${count(bot, "glass_bottle")}`,
       );
     }
-    // Run 844: the first brew with two rods in reach stopped here, three
-    // bottles and none filled, while the stash held three potions. Take those
-    // before giving up; a water bottle is what sugar brews from.
+
     if (count(bot, "potion") === 0) {
       await take("potion", 3);
+      if (!ownsCurrentNavigation(bot)) {
+        return { success: false, message: "Brewing yielded after movement changed hands." };
+      }
       console.log(`[Brew] ${bot.username}: took banked potions instead -> ${count(bot, "potion")}`);
     }
     if (count(bot, "potion") === 0) return { success: false, message: "No water bottles: couldn't fill any." };
@@ -189,13 +228,12 @@ export const brewPotionSkill: Skill = {
     if (!stand) {
       step("Placing the brewing stand...", 0.6);
       await safeGoto(bot, new goals.GoalNear(STASH_POS.x, STASH_POS.y, STASH_POS.z, 4), 30_000).catch(() => {});
+      if (!ownsCurrentNavigation(bot)) {
+        return { success: false, message: "Brewing yielded after movement changed hands." };
+      }
       const item = bot.inventory.items().find((i) => i.name === "brewing_stand");
       if (item) {
         await bot.equip(item, "hand").catch(() => {});
-        // Run 846: the first placement tried six cells beside the stash and
-        // all six were chests, torches or rough ground. Try every air cell on
-        // a solid top face within three blocks, nearest first, skipping the
-        // cells the bot itself stands in.
         const pos = bot.entity.position.floored();
         const spots: Vec3[] = [];
         for (let dx = -3; dx <= 3; dx++) {
@@ -209,6 +247,7 @@ export const brewPotionSkill: Skill = {
         spots.sort((a, b) => a.distanceTo(pos) - b.distanceTo(pos));
         let tried = 0;
         for (const t of spots) {
+          if (!ownsCurrentNavigation(bot) || signal.aborted) break;
           const target = bot.blockAt(t);
           const below = bot.blockAt(t.offset(0, -1, 0));
           if (!target || target.name !== "air" || !below || below.boundingBox !== "block") continue;
@@ -226,6 +265,9 @@ export const brewPotionSkill: Skill = {
           `[Brew] ${bot.username}: stand placement tried ${tried} spot(s) -> ${placedStand() ? "placed" : "none took"}`,
         );
       }
+      if (!ownsCurrentNavigation(bot)) {
+        return { success: false, message: "Brewing yielded after movement changed hands." };
+      }
       stand = placedStand();
       if (!stand) return { success: false, message: "Couldn't place the brewing stand here." };
     }
@@ -235,11 +277,24 @@ export const brewPotionSkill: Skill = {
     await safeGoto(bot, new goals.GoalNear(stand.position.x, stand.position.y, stand.position.z, 2), 20_000).catch(
       () => {},
     );
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "Brewing yielded after movement changed hands." };
+    }
     const win = await bot.openBlock(stand).catch(() => null);
     if (!win) return { success: false, message: "Couldn't open the brewing stand." };
+    // Mineflayer resolves a pending open from the next windowOpen event,
+    // which can belong to another skill after navigation changes hands.
+    const canUseStand = () => ownsCurrentNavigation(bot) && !signal.aborted && bot.currentWindow === win;
+    const interrupted = () => ({
+      success: false,
+      message: signal.aborted
+        ? "Brewing aborted."
+        : "Brewing yielded after movement changed hands or the stand closed.",
+    });
+    if (!canUseStand()) return interrupted();
     try {
       const move = async (name: string, dest: number) => {
-        if (win.slots[dest]) return;
+        if (!canUseStand() || win.slots[dest]) return;
         const id = mcDataLoader(bot.version).itemsByName[name]?.id;
         if (id === undefined) return;
         const it = win.findInventoryItem(id, null, false);
@@ -248,6 +303,7 @@ export const brewPotionSkill: Skill = {
       await move("blaze_powder", FUEL_SLOT);
       for (const s of BOTTLE_SLOTS) await move("potion", s);
       await move("sugar", INGREDIENT_SLOT);
+      if (!canUseStand()) return interrupted();
       console.log(
         `[Brew] ${bot.username}: loaded fuel=${win.slots[FUEL_SLOT]?.name} ingredient=${win.slots[INGREDIENT_SLOT]?.name} bottles=${BOTTLE_SLOTS.map((s) => win.slots[s]?.name ?? "-").join(",")}`,
       );
@@ -255,19 +311,24 @@ export const brewPotionSkill: Skill = {
         return { success: false, message: "Couldn't load the brewing stand." };
       }
       const until = Date.now() + BREW_WAIT_MS;
-      while (Date.now() < until && win.slots[INGREDIENT_SLOT] && !signal.aborted) {
-        await new Promise((r) => setTimeout(r, 1000));
+      while (Date.now() < until && win.slots[INGREDIENT_SLOT] && canUseStand()) {
+        if (!(await sleepWhileOwned(bot, signal, 1000))) break;
       }
+      if (!canUseStand()) return interrupted();
       if (win.slots[INGREDIENT_SLOT]) {
         return { success: false, message: "The sugar did not brew (bottles may not hold water)." };
       }
       // Taking the potion out is the advancement.
       for (const s of BOTTLE_SLOTS) {
-        if (win.slots[s]) await bot.clickWindow(s, 0, 1).catch(() => {});
+        if (!canUseStand()) return interrupted();
+        if (win.slots[s]) {
+          await bot.clickWindow(s, 0, 1).catch(() => {});
+        }
       }
+      if (!canUseStand()) return interrupted();
       console.log(`[Brew] ${bot.username}: brewed and took ${count(bot, "potion")} potions`);
     } finally {
-      bot.closeWindow(win);
+      if (bot.currentWindow === win) bot.closeWindow(win);
     }
     return { success: true, message: "Brewed a Mundane Potion at the stand by the stash." };
   },
