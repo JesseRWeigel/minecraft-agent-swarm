@@ -222,12 +222,12 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
           });
         });
 
-        if (signal.aborted) return { kind: "interrupted" };
+        if (signal.aborted || !ownsNavigation(navScope)) return { kind: "interrupted" };
         if (!gatherResult.success) {
           return { kind: "gather_failed", message: gatherResult.message };
         }
       } catch (err: any) {
-        if (signal.aborted) return { kind: "interrupted" };
+        if (signal.aborted || !ownsNavigation(navScope)) return { kind: "interrupted" };
         return { kind: "gather_crashed", message: err?.message ?? String(err) };
       }
     }

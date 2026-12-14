@@ -118,6 +118,7 @@ function generatedSkill(
         active: true,
       });
       const invocationController = new AbortController();
+      let runnerSettled = false;
       const abortInvocation = () => invocationController.abort();
       if (signal.aborted) abortInvocation();
       else signal.addEventListener("abort", abortInvocation, { once: true });
@@ -154,12 +155,15 @@ function generatedSkill(
           return { success: false, message: `${artifact.name} failed: ${result.error ?? "isolated worker failed"}` };
         }
         const detail = typeof result.value === "string" ? result.value.slice(0, 300) : "completed";
+        runnerSettled = true;
         return { success: true, message: `${artifact.name} ${detail}.` };
       } catch (error) {
         return { success: false, message: `${artifact.name} isolated worker failed: ${(error as Error).message}` };
       } finally {
         signal.removeEventListener("abort", abortInvocation);
-        invocationController.abort();
+        if (!runnerSettled) {
+          invocationController.abort();
+        }
       }
     },
   };

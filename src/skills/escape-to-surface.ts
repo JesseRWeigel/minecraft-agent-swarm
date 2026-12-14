@@ -3,7 +3,14 @@ import { Vec3 } from "vec3";
 import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
-import { baseMoves, safeGoto, headUnderWater, ownsCurrentNavigation, rescueDigging } from "../bot/navigation.js";
+import {
+  baseMoves,
+  safeGoto,
+  headUnderWater,
+  holdManualNavigationKeys,
+  ownsCurrentNavigation,
+  rescueDigging,
+} from "../bot/navigation.js";
 
 /**
  * escape_to_surface — free a bot that has softlocked underground.
@@ -122,7 +129,7 @@ async function handDig(bot: Bot, x: number, y: number, z: number): Promise<boole
   }
   if (!ownsCurrentNavigation(bot)) return false;
   const floating = inWater(bot);
-  if (floating) bot.setControlState("jump", true);
+  const releaseJump = floating ? holdManualNavigationKeys(bot, "jump") : undefined;
   let digTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
@@ -145,8 +152,8 @@ async function handDig(bot: Bot, x: number, y: number, z: number): Promise<boole
     }
   } finally {
     if (digTimer) clearTimeout(digTimer);
+    releaseJump?.();
   }
-  if (floating && ownsCurrentNavigation(bot)) bot.setControlState("jump", false);
   const after = bot.blockAt(pos);
   const gone = !after || after.boundingBox !== "block";
   if (!gone) {
@@ -382,7 +389,7 @@ async function stepIntoCell(bot: Bot, cx: number, cy: number, cz: number, maxMs 
   }
   if (!ownsCurrentNavigation(bot)) return false;
   const until = Date.now() + maxMs;
-  bot.setControlState("forward", true);
+  const releaseForward = holdManualNavigationKeys(bot, "forward");
   try {
     while (Date.now() < until && ownsCurrentNavigation(bot)) {
       const p = bot.entity.position;
@@ -390,7 +397,7 @@ async function stepIntoCell(bot: Bot, cx: number, cy: number, cz: number, maxMs 
       await new Promise((r) => setTimeout(r, 50));
     }
   } finally {
-    if (ownsCurrentNavigation(bot)) bot.setControlState("forward", false);
+    releaseForward();
   }
   if (!ownsCurrentNavigation(bot)) return false;
   const p = bot.entity.position;
@@ -514,7 +521,7 @@ async function swimUp(bot: Bot): Promise<number> {
   if (!inWater(bot) || headAboveWater(bot)) return 0; // at the surface: bobbing reads as +1 forever
   let lastY = bot.entity.position.y;
   let stalls = 0;
-  bot.setControlState("jump", true);
+  const releaseJump = holdManualNavigationKeys(bot, "jump");
   try {
     for (let i = 0; i < 40 && ownsCurrentNavigation(bot) && inWater(bot) && !headAboveWater(bot); i++) {
       await new Promise((r) => setTimeout(r, 250));
@@ -526,7 +533,7 @@ async function swimUp(bot: Bot): Promise<number> {
       } else if (++stalls >= 6) break; // ceiling or surface reached
     }
   } finally {
-    if (ownsCurrentNavigation(bot)) bot.setControlState("jump", false);
+    releaseJump();
   }
   const gained = feet(bot).y - startY;
   if (gained > 0) console.log(`[EscapeDebug] ${bot.username}: swam up ${gained} blocks to y=${feet(bot).y}`);
@@ -771,12 +778,15 @@ export const escapeToSurfaceSkill: Skill = {
         /* look best-effort */
       }
       if (!ownsCurrentNavigation(bot)) break;
-      bot.setControlState("forward", true);
-      if (steppingUp) bot.setControlState("jump", true);
-      await new Promise((r) => setTimeout(r, 600));
+      const releaseStep = steppingUp
+        ? holdManualNavigationKeys(bot, "forward", "jump")
+        : holdManualNavigationKeys(bot, "forward");
+      try {
+        await new Promise((r) => setTimeout(r, 600));
+      } finally {
+        releaseStep();
+      }
       if (!ownsCurrentNavigation(bot)) break;
-      bot.setControlState("jump", false);
-      bot.setControlState("forward", false);
       await new Promise((r) => setTimeout(r, 200));
       if (!ownsCurrentNavigation(bot)) break;
 

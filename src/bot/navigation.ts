@@ -582,8 +582,43 @@ export function holdHandoffBackStep(bot: Bot): () => void {
   return release;
 }
 
+type ManualNavigationKey = "forward" | "jump" | "sneak";
+const manualNavigationKeys = new WeakMap<Bot, Map<ManualNavigationKey, () => void>>();
+
+// Release old manual inputs synchronously at takeover. The interrupted skill
+// might not resume until after the new owner presses the same keys.
+export function holdManualNavigationKeys(bot: Bot, ...keys: ManualNavigationKey[]): () => void {
+  if (!ownsCurrentNavigation(bot)) return () => {};
+  let held = manualNavigationKeys.get(bot);
+  if (!held) {
+    held = new Map();
+    manualNavigationKeys.set(bot, held);
+  }
+  const leases = held;
+  const releases = keys.map((key) => {
+    const release = () => {
+      if (leases.get(key) !== release) return;
+      leases.delete(key);
+      try {
+        bot.setControlState(key, false);
+      } catch {
+        // A disconnected bot may no longer accept controls.
+      }
+    };
+    leases.set(key, release);
+    try {
+      bot.setControlState(key, true);
+    } catch {
+      release();
+    }
+    return release;
+  });
+  return () => releases.forEach((release) => release());
+}
+
 export function bumpNavGeneration(bot: Bot): void {
   navGeneration.set(bot, (navGeneration.get(bot) ?? 0) + 1);
+  for (const release of manualNavigationKeys.get(bot)?.values() ?? []) release();
   try {
     handoffBackStep.get(bot)?.();
   } catch {

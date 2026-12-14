@@ -16,7 +16,7 @@
 import type { Bot } from "mineflayer";
 import { Vec3 } from "vec3";
 import pkg from "mineflayer-pathfinder";
-import { baseMoves, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
+import { baseMoves, holdManualNavigationKeys, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 import { holdHands, findDumpCell, type DumpProbe } from "./fluid.js";
 
 const { goals } = pkg;
@@ -113,6 +113,7 @@ async function sealCell(bot: Bot, cell: Vec3): Promise<boolean> {
   const item = bot.inventory.items().find((i) => SEAL_BLOCKS.includes(i.name));
   if (!item) return false;
   await bot.equip(item, "hand").catch(() => {});
+  if (!ownsCurrentNavigation(bot)) return false;
   // A reference face adjacent to the cell: prefer the block underneath (the
   // aquifer floor), then the four side walls of the shaft.
   const options: Array<[Vec3, Vec3]> = [
@@ -123,6 +124,7 @@ async function sealCell(bot: Bot, cell: Vec3): Promise<boolean> {
     [cell.offset(0, 0, -1), new Vec3(0, 0, 1)],
   ];
   for (const [refPos, face] of options) {
+    if (!ownsCurrentNavigation(bot)) return false;
     const ref = bot.blockAt(refPos);
     if (!ref || ref.name === "air" || ref.name.includes("water") || ref.name.includes("lava")) continue;
     try {
@@ -130,6 +132,7 @@ async function sealCell(bot: Bot, cell: Vec3): Promise<boolean> {
     } catch {
       continue;
     }
+    if (!ownsCurrentNavigation(bot)) return false;
     const now = bot.blockAt(cell);
     if (now && now.name !== "water" && now.name !== "flowing_water" && now.name !== "air") return true;
   }
@@ -253,7 +256,11 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
       const water = /^water (\d+) block\(s\) below/.exec(verdict.reason);
       if (water && seals < 6) {
         const cell = feet.offset(0, -parseInt(water[1], 10), 0);
-        if (await sealCell(bot, cell)) {
+        const sealed = await sealCell(bot, cell);
+        if (!ownsCurrentNavigation(bot)) {
+          return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
+        }
+        if (sealed) {
           seals++;
           continue;
         }
@@ -274,14 +281,15 @@ export async function digDownTo(bot: Bot, targetY: number, maxBlocks = 80, budge
       if (!ownsCurrentNavigation(bot)) {
         return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
       }
-      bot.setControlState("sneak", true);
-      bot.setControlState("forward", true);
-      await new Promise((r) => setTimeout(r, 350));
+      const releaseNudge = holdManualNavigationKeys(bot, "sneak", "forward");
+      try {
+        await new Promise((r) => setTimeout(r, 350));
+      } finally {
+        releaseNudge();
+      }
       if (!ownsCurrentNavigation(bot)) {
         return `Dug down ${dug} to y=${Math.floor(bot.entity.position.y)}, then yielded after movement changed hands.`;
       }
-      bot.setControlState("forward", false);
-      bot.setControlState("sneak", false);
     }
 
     const below = bot.blockAt(feet.offset(0, -1, 0));

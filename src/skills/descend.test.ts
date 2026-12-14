@@ -175,3 +175,70 @@ test("digDownTo yields when movement changes hands instead of clearing the new g
   assert.equal(clearedAfterTakeover, 0, "digDownTo must not clear the takeover owner's pathfinder goal");
   assert.equal(controls.get("forward"), true, "digDownTo must not release controls owned by the takeover");
 });
+
+test("a descent nudge releases its keys at takeover, before the new owner's input", async () => {
+  const { Vec3 } = await import("vec3");
+  const { bumpNavGeneration, captureNavigationScope, withNavigationScope } = await import("../bot/navigation.js");
+  const { digDownTo } = await import("./descend.js");
+  for (const successorMoves of [false, true]) {
+    const controls = new Map<string, boolean>();
+    const bot: any = {
+      username: "NudgeBot",
+      entity: { position: new Vec3(0.05, 64, 0.05) },
+      inventory: { items: () => [] },
+      pathfinder: { setGoal: () => {} },
+      blockAt: (p: any) => ({ name: p.y < 64 ? "stone" : "air", position: p }),
+      lookAt: async () => {},
+      setControlState: (key: string, value: boolean) => controls.set(key, value),
+    };
+    const inFlight = withNavigationScope(captureNavigationScope(bot), () => digDownTo(bot, 60, 5, 5000));
+    await Promise.resolve();
+    assert.deepEqual([controls.get("forward"), controls.get("sneak")], [true, true]);
+    bumpNavGeneration(bot);
+    const released = [controls.get("forward"), controls.get("sneak")];
+    if (successorMoves) controls.set("forward", true);
+    assert.match(await inFlight, /movement changed hands/);
+    assert.deepEqual(released, [false, false]);
+    assert.equal(controls.get("sneak"), false);
+    assert.equal(controls.get("forward"), successorMoves);
+  }
+});
+
+test("a flooded shaft starts no placement or retry after takeover", async () => {
+  const { Vec3 } = await import("vec3");
+  const { bumpNavGeneration, captureNavigationScope, withNavigationScope } = await import("../bot/navigation.js");
+  const { digDownTo } = await import("./descend.js");
+  for (const stage of ["equip", "placement", "never"]) {
+    let placements = 0;
+    let sealed = false;
+    const bot: any = {
+      username: "SealBot",
+      entity: { position: new Vec3(0.5, 64, 0.5) },
+      inventory: { items: () => [{ name: "cobblestone" }] },
+      pathfinder: { setGoal: () => {} },
+      blockAt: (p: any) => ({
+        name: p.y >= 64 ? "air" : p.y === 63 && p.x === 0 && p.z === 0 && !sealed ? "water" : "stone",
+        position: p,
+      }),
+      equip: async () => {
+        if (stage === "equip") bumpNavGeneration(bot);
+      },
+      placeBlock: async () => {
+        placements++;
+        if (stage === "never") {
+          sealed = true;
+          return;
+        }
+        if (stage === "placement" && placements === 1) bumpNavGeneration(bot);
+        throw new Error("mock placement rejected");
+      },
+      dig: async () => {
+        bot.entity.position = new Vec3(0.5, 63, 0.5);
+      },
+    };
+    const result = await withNavigationScope(captureNavigationScope(bot), () => digDownTo(bot, 63, 5, 5000));
+    assert.equal(placements, stage === "equip" ? 0 : 1);
+    if (stage === "never") assert.match(result, /y=63/);
+    else assert.match(result, /movement changed hands/);
+  }
+});
