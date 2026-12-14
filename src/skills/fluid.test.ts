@@ -276,3 +276,54 @@ test("overlapping holdHands windows never shrink the deadline or re-enable autoE
   assert.equal(handsBusy(bot), false);
   assert.equal(autoEatEnabled, true);
 });
+
+test("holdHands re-arms autoEat recovery when setTimeout fires sub-millisecond before Date.now() reaches until", async () => {
+  const { holdHands, handsBusy } = await import("./fluid.js");
+  let now = 10_000;
+  let autoEatEnabled = true;
+  const scheduled: Array<{ delay: number; fn: () => void }> = [];
+  const origNow = Date.now;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  Date.now = () => now;
+  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
+    const handle: any = { delay: delay ?? 0, fn, unref: () => handle };
+    scheduled.push(handle);
+    return handle;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((handle: any) => {
+    const idx = scheduled.indexOf(handle);
+    if (idx >= 0) scheduled.splice(idx, 1);
+  }) as typeof clearTimeout;
+  try {
+    const bot: any = {
+      autoEat: {
+        disableAuto: () => {
+          autoEatEnabled = false;
+        },
+        enableAuto: () => {
+          autoEatEnabled = true;
+        },
+      },
+    };
+    holdHands(bot, 110);
+    assert.equal(scheduled.length, 1);
+    // Simulate libuv waking the timer 1ms before Date.now() ticks to 10_110.
+    now = 10_109;
+    const first = scheduled.shift()!;
+    first.fn();
+    assert.equal(handsBusy(bot), true);
+    assert.equal(autoEatEnabled, false, "must not re-enable while 1ms remains");
+    assert.equal(scheduled.length, 1, "must schedule a follow-up timer instead of stranding autoEat disabled");
+
+    now = 10_111;
+    const retry = scheduled.shift()!;
+    retry.fn();
+    assert.equal(handsBusy(bot), false);
+    assert.equal(autoEatEnabled, true, "follow-up timer must re-enable autoEat once deadline passes");
+  } finally {
+    Date.now = origNow;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});

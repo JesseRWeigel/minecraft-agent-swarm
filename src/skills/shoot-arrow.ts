@@ -3,7 +3,7 @@ import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
 import mcDataLoader from "minecraft-data";
-import { baseMoves, safeGoto } from "../bot/navigation.js";
+import { baseMoves, holdNavigationItem, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 
 /**
  * shoot_arrow — Take Aim, deterministically.
@@ -45,6 +45,11 @@ export const shootArrowSkill: Skill = {
     const step = (message: string, progress: number) =>
       onProgress({ skillName: "shoot_arrow", phase: "Aim", progress, message, active: true });
     const resumable = (msg: string) => `${msg} invoke_skill {"skill":"shoot_arrow"} again to continue.`;
+    const interrupted = () => signal.aborted || !ownsCurrentNavigation(bot);
+    const yielded = (): SkillResult => ({
+      success: false,
+      message: resumable("Interrupted while aiming."),
+    });
 
     const { withdrawStash } = await import("./stash.js");
     const { STASH_POS } = await import("../bot/role.js");
@@ -56,26 +61,37 @@ export const shootArrowSkill: Skill = {
     // crossbow code further down. A crossbow does everything a bow does
     // here, so fetch one before spending string the swarm does not have.
     if (count(bot, "crossbow") < 1 && nearStash()) {
+      if (interrupted()) return yielded();
       step("Checking the armoury for a crossbow...", 0.1);
       await withdrawStash(bot, STASH_POS, "crossbow", 1, 30_000).catch(() => {});
+      if (interrupted()) return yielded();
     }
     const haveCrossbowEarly = count(bot, "crossbow") > 0;
 
     // --- Bow ---
     if (!haveCrossbowEarly && count(bot, "bow") < 1) {
       step("No bow yet — checking the stash...", 0.1);
-      if (nearStash()) await withdrawStash(bot, STASH_POS, "bow", 1, 30_000).catch(() => {});
+      if (nearStash()) {
+        if (interrupted()) return yielded();
+        await withdrawStash(bot, STASH_POS, "bow", 1, 30_000).catch(() => {});
+        if (interrupted()) return yielded();
+      }
     }
     if (!haveCrossbowEarly && count(bot, "bow") < 1) {
       if (count(bot, "string") < 3 && nearStash()) {
+        if (interrupted()) return yielded();
         await withdrawStash(bot, STASH_POS, "string", 3 - count(bot, "string"), 30_000).catch(() => {});
+        if (interrupted()) return yielded();
       }
       if (count(bot, "stick") < 3 && nearStash()) {
+        if (interrupted()) return yielded();
         await withdrawStash(bot, STASH_POS, "stick", 3, 30_000).catch(() => {});
+        if (interrupted()) return yielded();
       }
       if (count(bot, "string") < 3) {
         return { success: false, message: resumable(`Bow needs 3 string (have ${count(bot, "string")}).`) };
       }
+      if (interrupted()) return yielded();
       step("Crafting the bow...", 0.3);
       const mc = mcDataLoader(bot.version);
       const table = bot.findBlock({ matching: (b) => b.name === "crafting_table", maxDistance: 48 });
@@ -83,6 +99,7 @@ export const shootArrowSkill: Skill = {
       await safeGoto(bot, new goals.GoalNear(table.position.x, table.position.y, table.position.z, 2), 20_000).catch(
         () => {},
       );
+      if (interrupted()) return yielded();
       const recipe = bot.recipesFor(mc.itemsByName.bow.id, null, 1, table)[0];
       if (!recipe) return { success: false, message: resumable("Bow recipe unavailable (missing materials?).") };
       try {
@@ -94,12 +111,15 @@ export const shootArrowSkill: Skill = {
 
     // --- Arrows ---
     if (count(bot, "arrow") < 1 && nearStash()) {
+      if (interrupted()) return yielded();
       step("Taking arrows from the stash...", 0.5);
       await withdrawStash(bot, STASH_POS, "arrow", 8, 30_000).catch(() => {});
+      if (interrupted()) return yielded();
     }
     if (count(bot, "arrow") < 1) {
       return { success: false, message: resumable("Have the bow but no arrows in reach.") };
     }
+    if (interrupted()) return yielded();
 
     // --- Target ---
     // A caller chasing the pillager point asks for one by name. Fall back to
@@ -132,10 +152,12 @@ export const shootArrowSkill: Skill = {
     const closeTo = hunting ? 12 : 4;
     const giveUpAt = hunting ? 24 : 8;
     step(`Stalking a ${target.name} (${bot.entity.position.distanceTo(target.position).toFixed(0)} blocks)...`, 0.6);
+    if (interrupted()) return yielded();
     bot.pathfinder.setMovements(baseMoves(bot));
     if (bot.entity.position.distanceTo(target.position) > closeTo) {
       await safeGoto(bot, new goals.GoalFollow(target, closeTo), 30_000).catch(() => {});
     }
+    if (interrupted()) return yielded();
     if (!target.isValid || bot.entity.position.distanceTo(target.position) > giveUpAt) {
       return { success: false, message: resumable(`The ${target.name} slipped away before the shot.`) };
     }
@@ -149,55 +171,102 @@ export const shootArrowSkill: Skill = {
     const crossbow = bot.inventory.items().find((i) => i.name === "crossbow");
     const bow = crossbow ?? bot.inventory.items().find((i) => i.name === "bow");
     if (!bow) return { success: false, message: resumable("Bow vanished before the shot.") };
+    if (interrupted()) return yielded();
     await bot.equip(bow, "hand");
+    if (interrupted()) return yielded();
     const usingCrossbow = !!crossbow;
-    if (usingCrossbow) {
-      // Load it: hold, then release. The arrow stays on the string.
-      bot.activateItem();
-      await new Promise((r) => setTimeout(r, 1_500));
-      bot.deactivateItem();
-      await new Promise((r) => setTimeout(r, 300));
-      console.log(`[AimDebug] ${bot.username}: crossbow loaded, firing at ${target.name}`);
-    }
+
+    let releaseItem = () => {};
+    const activate = () => {
+      releaseItem = holdNavigationItem(bot);
+    };
+    const deactivate = () => releaseItem();
 
     let shots = 0;
     let hit = false;
+    let crossbowLoaded = false;
     // A hit earns Take Aim and Ol' Betsy. The pillager point needs the thing
     // DEAD, so keep firing while it lives, within a bounded number of shots.
     const maxShots = hunting ? 12 : 4;
     const done = () => (hunting ? !target.isValid : hit);
-    while (!done() && shots < maxShots && !signal.aborted) {
-      if (hunting && !target.isValid) break;
-      shots++;
-      step(`Full draw on the ${target.name} (shot ${shots})...`, 0.7 + shots * 0.05);
-      const hurtPromise = new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => {
-          bot.removeListener("entityHurt" as any, onHurt);
-          resolve(false);
-        }, 2_500);
-        const onHurt = (e: { id: number }) => {
-          if (e.id === target.id) {
+
+    try {
+      if (usingCrossbow) {
+        // Load it: hold, then release. The arrow stays on the string.
+        activate();
+        await new Promise((r) => setTimeout(r, 1_500));
+        deactivate();
+        if (interrupted()) return yielded();
+        crossbowLoaded = true;
+        await new Promise((r) => setTimeout(r, 300));
+        if (interrupted()) return yielded();
+        console.log(`[AimDebug] ${bot.username}: crossbow loaded, firing at ${target.name}`);
+      }
+
+      while (!done() && shots < maxShots && !interrupted()) {
+        if (hunting && !target.isValid) break;
+        if (usingCrossbow && !crossbowLoaded) {
+          // Reload before the next crossbow shot so multi-shot pillager hunts
+          // actually chamber a fresh bolt and single-hit animal plinks do not
+          // waste an extra post-hit reload.
+          activate();
+          await new Promise((r) => setTimeout(r, 1_500));
+          deactivate();
+          if (interrupted() || done()) break;
+          crossbowLoaded = true;
+          await new Promise((r) => setTimeout(r, 300));
+          if (interrupted() || done()) break;
+        }
+        shots++;
+        step(`Full draw on the ${target.name} (shot ${shots})...`, 0.7 + shots * 0.05);
+        let cleanupHurt = () => {};
+        const hurtPromise = new Promise<boolean>((resolve) => {
+          const onHurt = (e: { id: number }) => {
+            if (e.id === target.id) {
+              cleanupHurt();
+              resolve(true);
+            }
+          };
+          const timer = setTimeout(() => {
+            bot.removeListener("entityHurt" as any, onHurt);
+            resolve(false);
+          }, 2_500);
+          cleanupHurt = () => {
             clearTimeout(timer);
             bot.removeListener("entityHurt" as any, onHurt);
-            resolve(true);
+          };
+          bot.on("entityHurt" as any, onHurt);
+        });
+        try {
+          await bot.lookAt(target.position.offset(0, (target.height ?? 1.4) * 0.85, 0), true);
+          if (interrupted()) {
+            cleanupHurt();
+            break;
           }
-        };
-        bot.on("entityHurt" as any, onHurt);
-      });
-      await bot.lookAt(target.position.offset(0, (target.height ?? 1.4) * 0.85, 0), true);
-      bot.activateItem();
-      // A loaded crossbow fires on the click; a bow needs the draw held.
-      await new Promise((r) => setTimeout(r, usingCrossbow ? 250 : 1_400));
-      await bot.lookAt(target.position.offset(0, (target.height ?? 1.4) * 0.85, 0), true);
-      bot.deactivateItem();
-      if (usingCrossbow && !hit) {
-        // Reload for the next shot.
-        bot.activateItem();
-        await new Promise((r) => setTimeout(r, 1_500));
-        bot.deactivateItem();
+          activate();
+          // A loaded crossbow fires on the click; a bow needs the draw held.
+          await new Promise((r) => setTimeout(r, usingCrossbow ? 250 : 1_400));
+          if (!interrupted() && target.isValid) {
+            await bot.lookAt(target.position.offset(0, (target.height ?? 1.4) * 0.85, 0), true);
+          }
+          deactivate();
+          if (usingCrossbow) crossbowLoaded = false;
+          if (interrupted()) {
+            cleanupHurt();
+            break;
+          }
+          const shotHit = await hurtPromise;
+          hit = hit || shotHit || !target.isValid;
+        } finally {
+          cleanupHurt();
+          deactivate();
+        }
+        if (!done() && shots < maxShots && !interrupted()) {
+          await new Promise((r) => setTimeout(r, 800));
+        }
       }
-      hit = (await hurtPromise) || !target.isValid;
-      if (!done()) await new Promise((r) => setTimeout(r, 800));
+    } finally {
+      deactivate();
     }
 
     console.log(`[AimDebug] ${bot.username} vs ${target.name}: shots=${shots} hit=${hit} valid=${target.isValid}`);
@@ -208,6 +277,14 @@ export const shootArrowSkill: Skill = {
         stats: { shots },
       };
     }
+    if (!hunting && hit) {
+      return {
+        success: true,
+        message: `Arrow struck the ${target.name} from a ${usingCrossbow ? "crossbow" : "bow"}${usingCrossbow ? " — Ol' Betsy too" : ""}!`,
+        stats: { shots },
+      };
+    }
+    if (interrupted()) return yielded();
     if (hit) {
       return {
         success: true,

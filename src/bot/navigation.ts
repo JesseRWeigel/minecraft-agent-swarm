@@ -616,8 +616,34 @@ export function holdManualNavigationKeys(bot: Bot, ...keys: ManualNavigationKey[
   return () => releases.forEach((release) => release());
 }
 
+const navigationItemUse = new WeakMap<Bot, () => void>();
+
+// Release a skill's held item before the new owner can start using another.
+export function holdNavigationItem(bot: Bot): () => void {
+  if (!ownsCurrentNavigation(bot)) return () => {};
+  navigationItemUse.get(bot)?.();
+  const release = () => {
+    if (navigationItemUse.get(bot) !== release) return;
+    navigationItemUse.delete(bot);
+    try {
+      bot.deactivateItem();
+    } catch {
+      // A disconnected bot may no longer accept item commands.
+    }
+  };
+  navigationItemUse.set(bot, release);
+  try {
+    bot.activateItem();
+  } catch (error) {
+    release();
+    throw error;
+  }
+  return release;
+}
+
 export function bumpNavGeneration(bot: Bot): void {
   navGeneration.set(bot, (navGeneration.get(bot) ?? 0) + 1);
+  navigationItemUse.get(bot)?.();
   for (const release of manualNavigationKeys.get(bot)?.values() ?? []) release();
   try {
     handoffBackStep.get(bot)?.();

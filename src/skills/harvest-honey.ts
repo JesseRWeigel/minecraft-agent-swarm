@@ -2,10 +2,9 @@ import type { Bot } from "mineflayer";
 import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
-import { explorerMoves, safeGoto } from "../bot/navigation.js";
+import { explorerMoves, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 import { knownNests } from "../bot/nests.js";
 import { ensureCampfire, honeyLevel, FULL_HONEY } from "./wax-copper.js";
-import { executeAction } from "../bot/actions.js";
 
 /**
  * harvest_honey — Bee Our Guest: bottle honey from a nest with a campfire
@@ -25,6 +24,20 @@ function count(bot: Bot, name: string): number {
     .reduce((s, i) => s + i.count, 0);
 }
 
+async function raceWithTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export const harvestHoneySkill: Skill = {
   name: "harvest_honey",
   description:
@@ -42,6 +55,12 @@ export const harvestHoneySkill: Skill = {
     const step = (message: string, progress: number) =>
       onProgress({ skillName: "harvest_honey", phase: "Honey", progress, message, active: true });
     const resumable = (m: string) => `${m} invoke_skill {"skill":"harvest_honey"} again to continue.`;
+    const interrupted = () => signal.aborted || !ownsCurrentNavigation(bot);
+    const yielded = (): SkillResult =>
+      signal.aborted
+        ? { success: false, message: "Aborted." }
+        : { success: false, message: resumable("Interrupted while harvesting honey.") };
+    if (interrupted()) return yielded();
 
     // --- Phase A: a glass bottle, plus the campfire kit (the meadows around
     // the nests have no trees, and run 534 stalled at the nest on "need coal
@@ -63,12 +82,10 @@ export const harvestHoneySkill: Skill = {
       if (logsHeld() < 3) want.push(["oak_log", 3]);
       if (count(bot, "stick") < 3) want.push(["stick", 4]);
       for (const [name, n] of want) {
-        if (signal.aborted) break;
-        await Promise.race([
-          withdrawStash(bot, STASH_POS, name, n),
-          new Promise<void>((r) => setTimeout(r, 40_000)),
-        ]).catch(() => {});
+        if (interrupted()) break;
+        await raceWithTimeout(withdrawStash(bot, STASH_POS, name, n), 40_000).catch(() => {});
       }
+      if (interrupted()) return yielded();
       console.log(
         `[HoneyDebug] ${bot.username}: kit after stash — coal ${count(bot, "coal")} logs ${logsHeld()} sticks ${count(bot, "stick")} glass ${count(bot, "glass")}`,
       );
@@ -80,12 +97,11 @@ export const harvestHoneySkill: Skill = {
             success: false,
             message: resumable("No glass bottle and no glass. Go to the stash for glass first."),
           };
+        if (interrupted()) return yielded();
         step("Withdrawing glass from the stash...", 0.1);
         const { withdrawStash } = await import("./stash.js");
-        await Promise.race([
-          withdrawStash(bot, STASH_POS, "glass", 3),
-          new Promise<void>((r) => setTimeout(r, 45_000)),
-        ]).catch(() => {});
+        await raceWithTimeout(withdrawStash(bot, STASH_POS, "glass", 3), 45_000).catch(() => {});
+        if (interrupted()) return yielded();
       }
       if (count(bot, "glass") < 3) {
         return {
@@ -93,12 +109,15 @@ export const harvestHoneySkill: Skill = {
           message: resumable(`Only ${count(bot, "glass")} glass in the pack and the stash gave none (need 3).`),
         };
       }
+      if (interrupted()) return yielded();
       step("Crafting a glass bottle...", 0.2);
+      const { executeAction } = await import("../bot/actions.js");
       const r = await executeAction(bot, "craft", { item: "glass_bottle", count: 1 }).catch((e: Error) => e.message);
+      if (interrupted()) return yielded();
       if (count(bot, "glass_bottle") < 1)
         return { success: false, message: resumable(`Couldn't craft a bottle: ${String(r).slice(0, 80)}`) };
     }
-    if (signal.aborted) return { success: false, message: "Aborted." };
+    if (interrupted()) return yielded();
 
     // --- Phase B: the nest ---
     const here = bot.entity.position;
@@ -112,19 +131,22 @@ export const harvestHoneySkill: Skill = {
       bot.pathfinder.setMovements(explorerMoves(bot));
       const deadline = Date.now() + 170_000;
       let guard = 0;
-      while (gapXZ() > 24 && Date.now() < deadline && !signal.aborted) {
+      while (gapXZ() > 24 && Date.now() < deadline && !interrupted()) {
         step(`Walking to the nest — ${Math.round(gapXZ())} blocks out...`, 0.3);
         const before = gapXZ();
         const t = Math.min(1, 100 / before);
         const wx = Math.round(bot.entity.position.x + (target.x - bot.entity.position.x) * t);
         const wz = Math.round(bot.entity.position.z + (target.z - bot.entity.position.z) * t);
         await safeGoto(bot, new goals.GoalNearXZ(wx, wz, 10), 45_000, 12_000).catch(() => {});
+        if (interrupted()) return yielded();
         if (before - gapXZ() >= 6) guard = 0;
         else if (++guard >= 3) break;
       }
     }
+    if (interrupted()) return yielded();
     if (gapXZ() <= 40) {
       await safeGoto(bot, new goals.GoalNear(target.x, target.y, target.z, 3), 45_000, 12_000).catch(() => {});
+      if (interrupted()) return yielded();
     }
     const { Vec3 } = await import("vec3");
     const hive = bot.blockAt(new Vec3(target.x, target.y, target.z));
@@ -137,18 +159,22 @@ export const harvestHoneySkill: Skill = {
       };
     }
 
+    if (interrupted()) return yielded();
     step("Seating a campfire under the nest...", 0.6);
     const fire = await ensureCampfire(bot, hive);
+    if (interrupted()) return yielded();
     if (fire) return { success: false, message: resumable(`No campfire under the nest: ${fire}.`) };
 
     let level = honeyLevel(hive.getProperties() as Record<string, unknown>) ?? 0;
     const until = Date.now() + 180_000;
-    while (level < FULL_HONEY && Date.now() < until && !signal.aborted) {
+    while (level < FULL_HONEY && Date.now() < until && !interrupted()) {
       step(`Nest at honey ${level}/${FULL_HONEY} — waiting for the bees...`, 0.7);
       await new Promise((r) => setTimeout(r, 10_000));
+      if (interrupted()) return yielded();
       const b = bot.blockAt(hive.position);
       level = (b && honeyLevel(b.getProperties() as Record<string, unknown>)) ?? level;
     }
+    if (interrupted()) return yielded();
     if (level < FULL_HONEY) {
       return {
         success: false,
@@ -159,9 +185,12 @@ export const harvestHoneySkill: Skill = {
     step("Bottling the honey...", 0.9);
     const bottle = bot.inventory.items().find((i) => i.name === "glass_bottle");
     if (!bottle) return { success: false, message: resumable("The glass bottle went missing.") };
+    if (interrupted()) return yielded();
     const before = count(bot, "honey_bottle");
     await bot.equip(bottle, "hand");
+    if (interrupted()) return yielded();
     await bot.lookAt(hive.position.offset(0.5, 0.5, 0.5), true);
+    if (interrupted()) return yielded();
     await bot.activateBlock(hive).catch(() => {});
     await new Promise((r) => setTimeout(r, 1200));
     const gained = count(bot, "honey_bottle") - before;

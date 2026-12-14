@@ -45,13 +45,21 @@ export function holdHands(bot: Bot, ms: number): void {
     ae.disableAuto();
     const prev = autoEatTimers.get(bot);
     if (prev) clearTimeout(prev);
-    const delay = Math.max(0, until - Date.now());
-    const timer = setTimeout(() => {
-      if (autoEatTimers.get(bot) === timer) autoEatTimers.delete(bot);
-      if (!handsBusy(bot)) ae.enableAuto?.();
-    }, delay);
-    timer.unref?.();
-    autoEatTimers.set(bot, timer);
+    const armReenable = (delayMs: number) => {
+      const timer = setTimeout(() => {
+        if (autoEatTimers.get(bot) !== timer) return;
+        const remaining = (handsBusyMap.get(bot) ?? 0) - Date.now();
+        if (remaining > 0) {
+          armReenable(remaining + 1);
+          return;
+        }
+        autoEatTimers.delete(bot);
+        ae.enableAuto?.();
+      }, delayMs);
+      timer.unref?.();
+      autoEatTimers.set(bot, timer);
+    };
+    armReenable(Math.max(0, until - Date.now()));
   }
 }
 
