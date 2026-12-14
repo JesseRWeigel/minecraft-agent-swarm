@@ -209,3 +209,47 @@ test("generatedSkill teardown does not clear pathfinder goal or stop digging aft
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+test("clean worker close does not stop a bot after its last capability has finished", async () => {
+  const f = await approvedFixture();
+  const termination = new AbortController();
+  let waits = 0;
+  let stops = 0;
+  const bot: any = {
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    pathfinder: {
+      setGoal: () => {
+        stops++;
+      },
+    },
+    stopDigging: () => {
+      stops++;
+    },
+    waitForTicks: async () => {
+      waits++;
+    },
+  };
+  try {
+    await loadApprovedGeneratedSkills({
+      enabled: true,
+      root: f.root,
+      policyHash: "policy-v1",
+      bwrapPath: "/fixture/bwrap",
+      nodePath: "/fixture/node",
+      runner: async ({ capabilityHandler }) => {
+        await capabilityHandler("wait", { ticks: 1 }, termination.signal);
+        // The real runner aborts its transport signal on child close, including
+        // normal exit. A finished capability no longer has bot work to stop.
+        termination.abort();
+        return { success: true, value: "done", requests: 1, sha256: f.candidate.sha256, policyHash: "policy-v1" };
+      },
+    });
+    const result = await skillRegistry.get("approvedFixture")!.execute(bot, {}, new AbortController().signal, () => {});
+    assert.equal(result.success, true);
+    assert.equal(waits, 1);
+    assert.equal(stops, 0);
+  } finally {
+    clearGeneratedSkills();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});

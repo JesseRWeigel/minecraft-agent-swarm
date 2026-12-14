@@ -145,8 +145,8 @@ export function createGeneratedCapabilityHandler(
   };
   const run = <T>(start: () => Promise<T>, timeoutMs = 15_000) =>
     bounded(stopOwnedOperations, start, signal, poison, Math.min(timeoutMs, options.operationTimeoutMs ?? timeoutMs));
-  const stopOnAbort = () => stopOwnedOperations();
-  signal.addEventListener("abort", stopOnAbort, { once: true });
+  // Only a pending bounded operation should stop bot controls on abort.
+  // The transport closes its signal even after the last operation completes.
 
   const charge = (method: GeneratedCapabilityMethod, amount = 1) => {
     const next = (uses.get(method) ?? 0) + amount;
