@@ -47,6 +47,8 @@ import {
   safeGoto,
   collectNearbyDrops,
   bumpNavGeneration,
+  drownRescueActive,
+  getNavGeneration,
   headUnderWater,
 } from "./navigation.js";
 /** Re-exported navigation helpers used by actions and skill implementations. */
@@ -94,21 +96,25 @@ export async function executeAction(
   // the interrupted skill walk retried against the flee's goal in a 1s-cadence
   // tug-of-war (2,750 retry lines in one 2h run).
   bumpNavGeneration(bot);
+  const actionGen = getNavGeneration(bot);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<string>((resolve) => {
     timer = setTimeout(() => {
-      // Deliberate takeover: the timed-out action's walk must not retry itself.
-      bumpNavGeneration(bot);
-      try {
-        bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
-      } catch {
-        /* best effort */
-      }
-      try {
-        bot.stopDigging();
-      } catch {
-        /* best effort */
+      // Only stop pathfinder/digging when this action still owns movement; a
+      // reactive flee, drown rescue, or chat command may have already taken over.
+      if (getNavGeneration(bot) === actionGen && !drownRescueActive(bot)) {
+        bumpNavGeneration(bot);
+        try {
+          bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+        } catch {
+          /* best effort */
+        }
+        try {
+          bot.stopDigging();
+        } catch {
+          /* best effort */
+        }
       }
       resolve(`Action "${action}" timed out after ${DIRECT_ACTION_TIMEOUT_MS / 1000}s — aborted to free the brain.`);
     }, DIRECT_ACTION_TIMEOUT_MS);
@@ -411,6 +417,8 @@ async function executeRegisteredSkill(
 const WOOD_LEASH_RADIUS = 200;
 
 async function gatherWood(bot: Bot, count: number): Promise<string> {
+  const genAtStart = getNavGeneration(bot);
+  const ownsMovement = () => getNavGeneration(bot) === genAtStart && !drownRescueActive(bot);
   // Use shared LOG_TYPES so pale_oak_log (MC 1.21.4) and future wood types are included
   const logTypes = LOG_TYPES as readonly string[];
 
@@ -510,6 +518,9 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
     } catch {
       /* best effort — continue anyway */
     }
+    if (!ownsMovement()) {
+      return "Wood gathering interrupted after movement changed hands.";
+    }
     bot.pathfinder.setMovements(explorerMoves(bot));
   }
 
@@ -541,6 +552,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
   // 30s goto = 140s < 150s.
   const gatherStart = Date.now();
   for (const pos of allLogs) {
+    if (!ownsMovement()) break;
     if (gathered >= count) break;
     if (Date.now() - gatherStart > 110000) {
       skip.budget++;
@@ -600,6 +612,10 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
       // Y-floor guard: if pathfinder dives below Y=60 (lake bed) stop navigation to prevent drowning
       const Y_FLOOR = 60;
       const yGuard = setInterval(() => {
+        if (!ownsMovement()) {
+          clearInterval(yGuard);
+          return;
+        }
         if (bot.entity.position.y < Y_FLOOR) {
           bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
         }
@@ -613,10 +629,12 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
         try {
           await safeGoto(bot, new goals.GoalNear(basePos.x, basePos.y, basePos.z, 3), 30000, 12000);
         } catch (e) {
+          if (!ownsMovement()) break;
           // Run 855: four approaches at the east forest failed from 14 blocks
           // on level ground and the reason was swallowed here. Say it.
           console.log(`[GatherDebug] clean approach to ${basePos} failed: ${(e as Error).message.slice(0, 100)}`);
         }
+        if (!ownsMovement()) break;
         // Young regrown trees sit inside ground-level leaf bushes that the
         // no-dig movement can't push through — at the regrown forest EVERY
         // approach failed ("Couldn't reach any trees... pathfinding failed").
@@ -636,6 +654,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
             throw e;
           });
         }
+        if (!ownsMovement()) break;
         await digSafe(bot, log);
         gathered++;
         // Fell the WHOLE trunk, not just one block: logs above float (classic
@@ -646,7 +665,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
         let felled = 0;
         // Cap 12, not 6: a 6-cap left the tops of tall oaks floating, and those
         // remnants are exactly what poisons the finder (see count comment above).
-        while (above && (logTypes as readonly string[]).includes(above.name) && felled < 12) {
+        while (ownsMovement() && above && (logTypes as readonly string[]).includes(above.name) && felled < 12) {
           try {
             await digSafe(bot, above);
             felled++;
@@ -657,12 +676,16 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
         }
         gathered += felled;
         chopSpots.push(basePos.clone()); // remember the trunk spot to replant on
+        if (!ownsMovement()) break;
         // Walk over the drops — digging alone leaves the items on the ground
         await new Promise((r) => setTimeout(r, 600));
+        if (!ownsMovement()) break;
         await collectNearbyDrops(bot, 8, 9000);
       } finally {
         clearInterval(yGuard);
-        bot.pathfinder.thinkTimeout = prevThinkTimeout;
+        if (ownsMovement()) {
+          bot.pathfinder.thinkTimeout = prevThinkTimeout;
+        }
       }
     } catch {
       // This log was unreachable — skip it and try the next one.
@@ -692,6 +715,13 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
   // weeks before all 64 were floaters too. Chopping them is self-correcting:
   // every floater harvested is permanently one fewer bad candidate.
   //
+  if (!ownsMovement()) {
+    const partial = countLogsInInventory() - logsBefore;
+    return partial > 0
+      ? `Gathered ${partial} logs before movement changed hands.`
+      : "Wood gathering interrupted after movement changed hands.";
+  }
+
   // Real trees still win — this only runs when the main pass came back empty.
   if (gathered === 0 && floaters.length > 0) {
     // Height cap. Salvage pillars up to reach a hovering trunk, and falls became
@@ -717,7 +747,7 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
     }
 
     for (const fpos of reachable.slice(0, 3)) {
-      if (Date.now() - gatherStart > 100000) break;
+      if (!ownsMovement() || Date.now() - gatherStart > 100000) break;
       // Ground level before any towering, so the descent below knows where home is.
       const groundY = bot.entity.position.y;
       try {
@@ -754,9 +784,18 @@ async function gatherWood(bot: Bot, count: number): Promise<string> {
       } catch {
         continue;
       } finally {
-        bot.pathfinder.setMovements(explorerMoves(bot));
+        if (ownsMovement()) {
+          bot.pathfinder.setMovements(explorerMoves(bot));
+        }
       }
     }
+  }
+
+  if (!ownsMovement()) {
+    const partial = countLogsInInventory() - logsBefore;
+    return partial > 0
+      ? `Gathered ${partial} logs before movement changed hands.`
+      : "Wood gathering interrupted after movement changed hands.";
   }
 
   // Sustainability: replant saplings so the forest regrows. Trees never come
@@ -1299,6 +1338,8 @@ export function snapToStandable(bot: Bot, x: number, y: number, z: number): numb
  */
 async function giveItem(bot: Bot, to: string, itemName: string, count: number): Promise<string> {
   if (!to) return "give_item needs a 'to' param (teammate name).";
+  const genAtStart = getNavGeneration(bot);
+  const ownsMovement = () => getNavGeneration(bot) === genAtStart && !drownRescueActive(bot);
   if (!itemName) return "give_item needs an 'item' param.";
 
   const item = bot.inventory.items().find((i) => i.name === itemName || i.name.includes(itemName));
@@ -1356,7 +1397,13 @@ async function giveItem(bot: Bot, to: string, itemName: string, count: number): 
       .filter((i) => i.name === item.name)
       .reduce((sum, i) => sum + i.count, 0);
   const beforeToss = countMine();
+  if (!ownsMovement()) {
+    return `Handoff to ${to} interrupted before tossing ${item.name}.`;
+  }
   await bot.toss(item.type, null, toGive);
+  if (!ownsMovement()) {
+    return `Tossed ${toGive}x ${item.name} toward ${to} before movement changed hands.`;
+  }
   // STEP AWAY from the drop: with both bots inside two blocks, the item
   // lands in BOTH pickup magnets and the giver's own magnet can win the
   // race — Forge "gave" Blade four gold, the ground cleared, delivery was
@@ -1364,8 +1411,14 @@ async function giveItem(bot: Bot, to: string, itemName: string, count: number): 
   // Backing off leaves the drop inside the recipient's magnet alone.
   bot.setControlState("back", true);
   await new Promise((r) => setTimeout(r, 1200));
+  if (!ownsMovement()) {
+    return `Tossed ${toGive}x ${item.name} toward ${to} before movement changed hands.`;
+  }
   bot.setControlState("back", false);
   await new Promise((r) => setTimeout(r, 2500)); // pickup time
+  if (!ownsMovement()) {
+    return `Tossed ${toGive}x ${item.name} toward ${to} before movement changed hands.`;
+  }
   const leftovers = Object.values(bot.entities).filter(
     (e) => e.name === "item" && e.position.distanceTo(bot.entity.position) < 6,
   ).length;

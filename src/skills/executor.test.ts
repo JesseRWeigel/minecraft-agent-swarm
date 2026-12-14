@@ -10,7 +10,7 @@ import { Vec3 } from "vec3";
 import { executeAction } from "../bot/actions.js";
 import { BotBrain } from "../bot/brain.js";
 import type { BotMemoryStore, SkillAttempt } from "../bot/memory.js";
-import { collectNearbyDrops } from "../bot/navigation.js";
+import { bumpNavGeneration, collectNearbyDrops, getNavGeneration } from "../bot/navigation.js";
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
 import {
   abortActiveSkill,
@@ -481,4 +481,55 @@ test("an equip finishing after the gathering timeout cannot place a crafting tab
   // Give the old coroutine a turn, including any dynamic import of vec3.
   await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
   assert.equal(placements, 0);
+});
+
+test("runSkill: hard watchdog frees the skill slot without resetting a newer movement owner", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const started = deferred();
+  let goalsClearedAfterTakeover = 0;
+  let digsStoppedAfterTakeover = 0;
+  let takenOver = false;
+
+  const { bot } = createMockBot({
+    pathfinder: {
+      setMovements: () => {},
+      goto: () => Promise.resolve(),
+      setGoal: (goal: unknown) => {
+        if (takenOver && goal === null) goalsClearedAfterTakeover++;
+      },
+      stop: () => {},
+      thinkTimeout: 5000,
+    },
+    stopDigging: () => {
+      if (takenOver) digsStoppedAfterTakeover++;
+    },
+  });
+
+  const hungSkill: Skill = {
+    name: "hung_skill_after_flee_takeover",
+    description: "Hangs after a reactive flee takes over movement",
+    params: {},
+    timeoutMs: 250,
+    estimateMaterials: () => ({}),
+    execute: async () => {
+      started.resolve();
+      return await new Promise(() => {});
+    },
+  };
+
+  const running = runSkill(bot, hungSkill, {});
+  await started.promise;
+
+  // Reactive flee claims pathfinder before the skill's 250ms watchdog expires.
+  takenOver = true;
+  bumpNavGeneration(bot);
+  const fleeGen = getNavGeneration(bot);
+
+  t.mock.timers.tick(250);
+  const outcome = await running;
+  assert.match(outcome, /timed out/);
+  assert.equal(isSkillRunning(bot), false);
+  assert.equal(getNavGeneration(bot), fleeGen, "expired skill watchdog must not bump a newer owner's navGeneration");
+  assert.equal(goalsClearedAfterTakeover, 0, "expired skill watchdog must not clear the newer owner's pathfinder goal");
+  assert.equal(digsStoppedAfterTakeover, 0, "expired skill watchdog must not stop the newer owner's dig");
 });

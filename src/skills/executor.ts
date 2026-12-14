@@ -16,7 +16,7 @@ import { gatherMaterials } from "./materials.js";
 import { updateOverlay } from "../stream/overlay.js";
 import { recordSkillAttempt } from "../bot/memory.js";
 import { getBotMemoryStore, registerBotMemory } from "../bot/memory-registry.js";
-import { bumpNavGeneration } from "../bot/navigation.js";
+import { bumpNavGeneration, drownRescueActive, getNavGeneration } from "../bot/navigation.js";
 
 /** Associates a bot with its memory store before skill execution begins. */
 export { registerBotMemory };
@@ -146,23 +146,27 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
   // hike + 130-block descent + tunnel and died at 240s mid-journey in run
   // 370, y=-14 of -58); every phase inside such skills is itself time-boxed.
   const MAX_SKILL_MS = skill.timeoutMs ?? 240_000;
+  let skillNavGen = getNavGeneration(bot);
   let watchdog: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<PhaseRunOutcome>((resolve) => {
     watchdog = setTimeout(() => {
-      // Deliberate takeover: the skill being killed must not retry its walks.
-      bumpNavGeneration(bot);
-      try {
-        bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
-      } catch {
-        /* best effort */
-      }
-      try {
-        // Release a hung bot.dig too — otherwise the orphaned skill promise
-        // stays blocked on it and keeps contesting the pathfinder with the
-        // reactive brain (observed: Flora's flee failing "Stuck" mid-hang).
-        bot.stopDigging();
-      } catch {
-        /* wasn't digging */
+      // Only stop movement/digging when this skill still owns navigation; a
+      // reactive flee, drown rescue, or replacement command may already hold it.
+      if (activeSkillMap.get(bot) === state && getNavGeneration(bot) === skillNavGen && !drownRescueActive(bot)) {
+        bumpNavGeneration(bot);
+        try {
+          bot.pathfinder.setGoal(null); // synchronous reset; stop() only raises a flag that kills the NEXT walk
+        } catch {
+          /* best effort */
+        }
+        try {
+          // Release a hung bot.dig too — otherwise the orphaned skill promise
+          // stays blocked on it and keeps contesting the pathfinder with the
+          // reactive brain (observed: Flora's flee failing "Stuck" mid-hang).
+          bot.stopDigging();
+        } catch {
+          /* wasn't digging */
+        }
       }
       resolve({
         kind: "completed",
@@ -194,6 +198,7 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
       const summary = materialsList.map(([k, v]) => `${v}x ${k}`).join(", ");
       console.log(`[Skill] Materials needed: ${summary}`);
       bumpNavGeneration(bot);
+      skillNavGen = getNavGeneration(bot);
 
       try {
         const gatherResult = await gatherMaterials(bot, materialsNeeded, signal, (msg, pct) => {
@@ -222,6 +227,7 @@ export async function runSkill(bot: Bot, skill: Skill, params: Record<string, an
     // owner — advance the nav generation so any earlier walk (a zombie skill's
     // still-unwinding safeGoto) stops retrying itself back into contention.
     bumpNavGeneration(bot);
+    skillNavGen = getNavGeneration(bot);
     const result = await skill.execute(bot, params, signal, (p) => {
       progress({
         ...p,

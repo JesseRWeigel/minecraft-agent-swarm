@@ -568,7 +568,7 @@ function navDiag(bot: Bot, goal: any, reason: string): string {
 export function bumpNavGeneration(bot: Bot): void {
   navGeneration.set(bot, (navGeneration.get(bot) ?? 0) + 1);
 }
-function getNavGeneration(bot: Bot): number {
+export function getNavGeneration(bot: Bot): number {
   return navGeneration.get(bot) ?? 0;
 }
 
