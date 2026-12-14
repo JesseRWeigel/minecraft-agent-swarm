@@ -2,7 +2,7 @@ import type { Bot } from "mineflayer";
 import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
-import { baseMoves, safeGoto } from "../bot/navigation.js";
+import { baseMoves, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 
 /**
  * tame_animal — earn Best Friends Forever by taming a horse the honest way.
@@ -19,6 +19,36 @@ export function nearestTameable(bot: Bot) {
   return bot.nearestEntity((e) => TAMEABLE.has(e.name ?? ""));
 }
 
+function safeDismount(bot: Bot): void {
+  try {
+    bot.dismount();
+  } catch {
+    /* already off */
+  }
+}
+
+function sleepWhileOwned(bot: Bot, signal: AbortSignal, totalMs: number): Promise<boolean> {
+  if (signal.aborted || !ownsCurrentNavigation(bot)) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(watcher);
+      signal.removeEventListener("abort", onAbort);
+      resolve(ok && !signal.aborted && ownsCurrentNavigation(bot));
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), totalMs);
+    const watcher = setInterval(() => {
+      if (signal.aborted || !ownsCurrentNavigation(bot)) finish(false);
+    }, 100);
+    watcher.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export const tameAnimalSkill: Skill = {
   name: "tame_animal",
   description:
@@ -33,6 +63,10 @@ export const tameAnimalSkill: Skill = {
     const step = (message: string, progress: number) =>
       onProgress({ skillName: "tame_animal", phase: "Tame", progress, message, active: true });
 
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "Taming yielded after movement changed hands." };
+    }
+
     const target = nearestTameable(bot);
     if (!target) {
       return { success: false, message: "No horse, donkey, or mule in sight." };
@@ -44,22 +78,21 @@ export const tameAnimalSkill: Skill = {
     // Mount with an EMPTY hand — holding a tool makes the click hit the
     // animal instead of riding it, and a hit horse takes off running.
     await bot.unequip("hand").catch(() => {});
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "Taming yielded after movement changed hands." };
+    }
     bot.pathfinder.setMovements(baseMoves(bot));
 
     const deadline = Date.now() + 180_000;
     let mounts = 0;
     let tamed = false;
-    // bot.vehicle alone is a LIAR: mineflayer can miss the eject packet and
-    // report the bot mounted forever — both first-night "tames" claimed
-    // success after one mount while the server granted nothing. The physical
-    // truth is position: a real rider tracks the animal. Require the saddle
-    // AND proximity to hold through two checks six seconds apart.
     const riding = () => !!(bot as any).vehicle && bot.entity.position.distanceTo(target.position) < 2.0;
-    while (!tamed && target.isValid && Date.now() < deadline && !signal.aborted) {
+
+    while (!tamed && target.isValid && Date.now() < deadline && !signal.aborted && ownsCurrentNavigation(bot)) {
       if (bot.entity.position.distanceTo(target.position) > 3 && !(bot as any).vehicle) {
         await safeGoto(bot, new goals.GoalFollow(target, 2), 10_000).catch(() => {});
       }
-      if (!target.isValid) break;
+      if (!target.isValid || signal.aborted || !ownsCurrentNavigation(bot)) break;
       try {
         bot.mount(target as Parameters<Bot["mount"]>[0]);
         mounts++;
@@ -67,27 +100,31 @@ export const tameAnimalSkill: Skill = {
       } catch {
         /* out of range or blocked — reposition and retry */
       }
-      await new Promise((r) => setTimeout(r, 6_000));
+      if (!(await sleepWhileOwned(bot, signal, 6_000))) {
+        if ((bot as any).vehicle) safeDismount(bot);
+        break;
+      }
       if (riding()) {
-        await new Promise((r) => setTimeout(r, 6_000));
-        if (riding()) tamed = true;
+        if (!(await sleepWhileOwned(bot, signal, 6_000))) {
+          if ((bot as any).vehicle) safeDismount(bot);
+          break;
+        }
+        if (riding() && ownsCurrentNavigation(bot)) tamed = true;
       }
       if (!tamed) {
-        try {
-          bot.dismount();
-        } catch {
-          /* already off */
-        }
-        await new Promise((r) => setTimeout(r, 700));
+        safeDismount(bot);
+        if (!(await sleepWhileOwned(bot, signal, 700))) break;
       }
     }
+
+    if (!ownsCurrentNavigation(bot)) {
+      if ((bot as any).vehicle) safeDismount(bot);
+      return { success: false, message: "Taming yielded after movement changed hands." };
+    }
+
     if (tamed) {
-      await new Promise((r) => setTimeout(r, 1_500));
-      try {
-        bot.dismount();
-      } catch {
-        /* already off */
-      }
+      await sleepWhileOwned(bot, signal, 1_500);
+      safeDismount(bot);
     }
 
     console.log(`[TameDebug] ${bot.username} vs ${species}: mounts=${mounts} tamed=${tamed} valid=${target.isValid}`);
