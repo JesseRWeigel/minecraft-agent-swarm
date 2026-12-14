@@ -12,7 +12,7 @@ import type { Bot } from "mineflayer";
 import { Vec3 } from "vec3";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
-import { baseMoves, safeGoto } from "../bot/navigation.js";
+import { baseMoves, ownsCurrentNavigation, safeGoto } from "../bot/navigation.js";
 import { persistentSet, persistBlacklist } from "./blacklists.js";
 
 export type Vec3Like = { x: number; y: number; z: number };
@@ -27,20 +27,31 @@ export type Vec3Like = { x: number; y: number; z: number };
  * is fresh; the window is short enough that the threat is still there after.
  */
 const handsBusyMap = new WeakMap<Bot, number>();
+const autoEatTimers = new WeakMap<Bot, ReturnType<typeof setTimeout>>();
 export function handsBusy(bot: Bot): boolean {
   return (handsBusyMap.get(bot) ?? 0) > Date.now();
 }
 export function holdHands(bot: Bot, ms: number): void {
-  handsBusyMap.set(bot, Date.now() + ms);
+  const until = Math.max(handsBusyMap.get(bot) ?? 0, Date.now() + ms);
+  handsBusyMap.set(bot, until);
   // The reactive brain defers while the latch is fresh — but mineflayer-auto-eat
   // swaps the held item on its own timer, outside the brain entirely. A third
   // point-blank scoop failure (standing 1.8, dy=0) survived the latch; a bot
   // whose hunger dips mid-scoop equips food instead of the bucket. Pause it
-  // for the same window.
+  // for the full combined window so an earlier shorter timer never re-enables
+  // autoEat while a newer holdHands window is still active.
   const ae = (bot as { autoEat?: { disableAuto?: () => void; enableAuto?: () => void } }).autoEat;
   if (ae?.disableAuto) {
     ae.disableAuto();
-    setTimeout(() => ae.enableAuto?.(), ms);
+    const prev = autoEatTimers.get(bot);
+    if (prev) clearTimeout(prev);
+    const delay = Math.max(0, until - Date.now());
+    const timer = setTimeout(() => {
+      if (autoEatTimers.get(bot) === timer) autoEatTimers.delete(bot);
+      if (!handsBusy(bot)) ae.enableAuto?.();
+    }, delay);
+    timer.unref?.();
+    autoEatTimers.set(bot, timer);
   }
 }
 
@@ -195,7 +206,10 @@ const badLavaPools = persistentSet("badLava");
 const scoopKey = (p: { x: number; y: number; z: number }) => `${p.x},${p.y},${p.z}`;
 
 /** Equip a bucket, walk to a safe approach square, and scoop. Returns a result sentence. */
+const INTERRUPTED_BY_TAKEOVER = "Navigation interrupted after movement changed hands.";
+
 export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<string> {
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   // Already carrying the goods — filling would be a wasted round trip.
   if (bot.inventory.items().some((i) => i.name === `${fluid}_bucket`)) {
     return `Filled bucket with ${fluid} (already had it).`;
@@ -222,6 +236,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
       const spot = findDumpCell(feet, probe, wrong.name === "lava_bucket" ? 3 : 1);
       if (spot) {
         const dumped = await emptyBucket(bot, spot);
+        if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
         if (!dumped.startsWith("Poured")) {
           console.log(`[Bucket] dump of ${wrong.name} at ${spot.x},${spot.y},${spot.z} failed: ${dumped}`);
         }
@@ -259,6 +274,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
   } catch {
     /* fall through to the reach check below, which reports the real distance */
   }
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
 
   // findBlock searches 32 blocks and the walk above is best-effort, so the bot
   // may still be nowhere near the lava. activateItem does nothing outside the
@@ -299,6 +315,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
         } catch {
           /* measured below */
         }
+        if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
         const q = bot.entity.position;
         console.log(
           `[Bucket] ${bot.username} lava step-in: stand cell ${stand.x},${stand.y},${stand.z}, ended ${q.distanceTo(new Vec3(sp.x + 0.5, sp.y + 0.5, sp.z + 0.5)).toFixed(1)} from source`,
@@ -312,6 +329,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
       } catch {
         /* measured below */
       }
+      if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
     }
   }
   if (!inReach()) {
@@ -338,6 +356,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
   // read held=cobblestone at 2.0 blocks with every other saboteur caged: the
   // same navigator that cancelled descent swings until digDownTo learned
   // setGoal(null).
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   bot.pathfinder.setGoal(null);
   holdHands(bot, 2_500);
   // Fresh item, unconditional equip, and a beat for the server to register
@@ -348,6 +367,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
   if (!b1) return `Bucket vanished on the way to the ${fluid}.`;
   await bot.equip(b1, "hand");
   await new Promise((r) => setTimeout(r, 150));
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
 
   // Fluids have NO interaction shape, so bot.activateBlock does nothing to them
   // — there is no block face to click. Filling a bucket is "look at the fluid,
@@ -359,11 +379,13 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
   // block internally. It does, and that is correct for solid blocks and inert
   // for fluid ones.
   await bot.lookAt(scoopAim(bot, source.position), true);
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   bot.activateItem();
   await new Promise((r) => setTimeout(r, 500)); // let the inventory packet land
 
   let filled = bot.inventory.items().some((i) => i.name === `${fluid}_bucket`);
   if (!filled) {
+    if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
     // The reach check passes at 4.5 but the server's own use-item ray starts
     // at the EYES and can fall short or clip a pool-rim block from that far.
     // The probe validated scoops at ~2 blocks; step in once and try again.
@@ -372,18 +394,22 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
     } catch {
       /* retry from wherever we got */
     }
+    if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
     bot.pathfinder.setGoal(null); // the navigator must not own a goal during the scoop
     holdHands(bot, 2_500);
     const b2 = bot.inventory.items().find((i) => i.name === "bucket");
     if (!b2) return `Bucket vanished on the way to the ${fluid}.`;
     await bot.equip(b2, "hand");
     await new Promise((r) => setTimeout(r, 150));
+    if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
     await bot.lookAt(scoopAim(bot, source.position), true);
+    if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
     bot.activateItem();
     await new Promise((r) => setTimeout(r, 500));
     filled = bot.inventory.items().some((i) => i.name === `${fluid}_bucket`);
   }
   if (filled) return `Filled a bucket with ${fluid}.`;
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
 
   // The crosshair diagnostic has named a solid occluder on every production
   // miss (cursor=dirt, cursor=stone) while flat probe scenes fill from the
@@ -403,11 +429,15 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
     if (occ && occ.position && occSafe && !FLUIDS.has(occ.name)) {
       const blk = bot.blockAt(occ.position);
       if (blk && blk.name !== "air") {
+        let digTimer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
             bot.dig(blk),
-            new Promise((_, rej) => setTimeout(() => rej(new Error("dig timeout")), 10_000)),
+            new Promise<never>((_, rej) => {
+              digTimer = setTimeout(() => rej(new Error("dig timeout")), 10_000);
+            }),
           ]);
+          if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
           console.log(
             `[Bucket] ${bot.username} dug the ${occ.name} occluder at ${occ.position.x},${occ.position.y},${occ.position.z} — retrying the scoop`,
           );
@@ -415,15 +445,20 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
           if (b3) {
             await bot.equip(b3, "hand");
             await new Promise((r) => setTimeout(r, 150));
+            if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
             await bot.lookAt(scoopAim(bot, source.position), true);
+            if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
             bot.activateItem();
             await new Promise((r) => setTimeout(r, 500));
             filled = bot.inventory.items().some((i) => i.name === `${fluid}_bucket`);
             if (filled) return `Filled a bucket with ${fluid}.`;
           }
         } catch {
-          bot.stopDigging();
+          if (ownsCurrentNavigation(bot)) bot.stopDigging();
+        } finally {
+          if (digTimer) clearTimeout(digTimer);
         }
+        if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
       }
     }
   }
@@ -446,6 +481,7 @@ export async function fillBucket(bot: Bot, fluid: "water" | "lava"): Promise<str
 
 /** Pour a full bucket so the fluid lands at `at`. Returns a result sentence. */
 export async function emptyBucket(bot: Bot, at: Vec3Like): Promise<string> {
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   const full = bot.inventory.items().find((i) => i.name === "water_bucket" || i.name === "lava_bucket");
   if (!full) return "No full bucket to empty.";
 
@@ -460,6 +496,7 @@ export async function emptyBucket(bot: Bot, at: Vec3Like): Promise<string> {
     } catch {
       // fall through to the reach check below
     }
+    if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
     if (bot.entity.position.distanceTo(new Vec3(at.x, at.y, at.z)) > 4.5) {
       // A radius goal near a filling frame is asking the pathfinder to stand
       // beside fresh lava, and it refuses — four pour walk-backs failed in
@@ -479,6 +516,7 @@ export async function emptyBucket(bot: Bot, at: Vec3Like): Promise<string> {
         } catch {
           /* measured below */
         }
+        if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
       }
       if (bot.entity.position.distanceTo(new Vec3(at.x, at.y, at.z)) > 4.5) {
         // Instrumented after twelve blind failures at one frame: where the
@@ -512,13 +550,16 @@ export async function emptyBucket(bot: Bot, at: Vec3Like): Promise<string> {
     return `No solid support under ${at.x},${at.y},${at.z} to pour against.`;
   }
 
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   bot.pathfinder.setGoal(null); // same rule for the pour: no goal-owning navigator mid-use
   holdHands(bot, 2_500);
   const fullNow = bot.inventory.items().find((i) => i.name === "water_bucket" || i.name === "lava_bucket");
   if (!fullNow) return "No full bucket to empty.";
   await bot.equip(fullNow, "hand");
   await new Promise((r) => setTimeout(r, 150));
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   await bot.lookAt(new Vec3(at.x + 0.5, at.y - 0.5, at.z + 0.5), true);
+  if (!ownsCurrentNavigation(bot)) return INTERRUPTED_BY_TAKEOVER;
   bot.activateItem();
   await new Promise((r) => setTimeout(r, 500)); // let the inventory packet land
 

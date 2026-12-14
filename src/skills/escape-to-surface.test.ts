@@ -92,3 +92,78 @@ test("arrived in cell: the tolerance can be widened for the final check", () => 
   assert.strictEqual(arrivedInCell(345.1, -351.5, 344, -352), false);
   assert.strictEqual(arrivedInCell(345.1, -351.5, 344, -352, 0.8), true);
 });
+
+test("escapeToSurfaceSkill yields when movement changes hands mid-dig without releasing the new owner's jump or forward keys", async () => {
+  const { Vec3 } = await import("vec3");
+  const { bumpNavGeneration, captureNavigationScope, withNavigationScope } = await import("../bot/navigation.js");
+  const { escapeToSurfaceSkill } = await import("./escape-to-surface.js");
+
+  const controls = new Map<string, boolean>();
+  let takeoverActive = false;
+  let digsAfterTakeover = 0;
+
+  const bot: any = {
+    username: "EscapeBot",
+    oxygenLevel: 20,
+    food: 20,
+    heldItem: { name: "iron_pickaxe", type: 1 },
+    game: { dimension: "minecraft:overworld" },
+    registry: { itemsByName: {}, blocksByName: {} },
+    entity: { position: new Vec3(0.5, 30, 0.5), velocity: new Vec3(0, 0, 0), onGround: true },
+    inventory: {
+      items: () => [{ name: "iron_pickaxe", count: 1, type: 1 }],
+    },
+    world: { getSkyLight: () => 0 },
+    findBlock: () => null,
+    canDigBlock: () => true,
+    digTime: () => 1_000,
+    blockAt: (p: any) => {
+      // Feet at (0, 30, 0) are in shallow water (head at y=31 is air so swimUp skips, floating=true in handDig).
+      if (p.x === 0 && p.y === 30 && p.z === 0) {
+        return { name: "water", position: p, boundingBox: "empty", digTime: () => 0 };
+      }
+      if (p.x === 0 && p.y === 31 && p.z === 0) {
+        return { name: "air", position: p, boundingBox: "empty", digTime: () => 0 };
+      }
+      return { name: "stone", position: p, boundingBox: "block", digTime: () => 1_000 };
+    },
+    pathfinder: {
+      goal: null,
+      setMovements: () => {},
+      setGoal: (g: unknown) => {
+        bot.pathfinder.goal = g;
+      },
+      stop: () => {},
+      goto: async () => {},
+    },
+    setControlState: (k: string, v: boolean) => {
+      controls.set(k, v);
+    },
+    lookAt: async () => {},
+    equip: async () => {},
+    stopDigging: () => {},
+    dig: async () => {
+      if (takeoverActive) {
+        digsAfterTakeover++;
+        return;
+      }
+      // Mid-dig, reactive flee / drown escape claims movement and holds jump + forward.
+      takeoverActive = true;
+      bumpNavGeneration(bot);
+      controls.set("jump", true);
+      controls.set("forward", true);
+      throw new Error("Digging aborted");
+    },
+    once: () => {},
+    on: () => {},
+    removeListener: () => {},
+  };
+
+  const controller = new AbortController();
+  const scope = captureNavigationScope(bot);
+  await withNavigationScope(scope, () => escapeToSurfaceSkill.execute(bot, {}, controller.signal, () => {}));
+
+  assert.equal(digsAfterTakeover, 0, "escapeToSurfaceSkill must not start more handDig calls after takeover");
+  assert.equal(controls.get("jump"), true, "handDig must not release jump after movement changed hands");
+  assert.equal(controls.get("forward"), true, "staircase hop must not release forward after movement changed hands");
+});

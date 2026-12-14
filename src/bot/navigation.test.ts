@@ -100,3 +100,20 @@ test("drowning escape refuses to dig through valuable blocks", () => {
   const escapeSource = fs.readFileSync(path.join(SRC, "bot", "drown-escape.ts"), "utf8");
   assert.match(escapeSource, /isPreciousBlock\(/, "the escape chooser must consult isPreciousBlock");
 });
+
+test("manual navigation keys release only leased inputs and ignore stale cleanup", async () => {
+  const { bumpNavGeneration, captureNavigationScope, holdManualNavigationKeys, withNavigationScope } =
+    await import("./navigation.js");
+  const controls = new Map([["sprint", true]]);
+  const bot: any = { setControlState: (control: string, state: boolean) => controls.set(control, state) };
+  const old = captureNavigationScope(bot);
+  const release = withNavigationScope(old, () => holdManualNavigationKeys(bot, "forward", "jump"));
+  bumpNavGeneration(bot);
+  assert.deepEqual(Object.fromEntries(controls), { sprint: true, forward: false, jump: false });
+  const next = withNavigationScope(captureNavigationScope(bot), () => holdManualNavigationKeys(bot, "jump"));
+  release();
+  withNavigationScope(old, () => holdManualNavigationKeys(bot, "sneak"))();
+  assert.deepEqual(Object.fromEntries(controls), { sprint: true, forward: false, jump: true });
+  next();
+  assert.equal(controls.get("jump"), false);
+});

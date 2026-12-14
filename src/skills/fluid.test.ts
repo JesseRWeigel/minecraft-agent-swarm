@@ -161,3 +161,118 @@ test("dry-ground mode refuses shore cells that touch the lake", () => {
   assert.ok(cell, "real dry land exists inland");
   assert.ok(cell.x <= 1, `cell at x=${cell.x} should not touch the lake at x>=3`);
 });
+
+test("fillBucket and emptyBucket stop after movement changes hands without resetting the new goal or scooping", async () => {
+  const { Vec3 } = await import("vec3");
+  const { bumpNavGeneration, captureNavigationScope, withNavigationScope } = await import("../bot/navigation.js");
+  const { fillBucket, emptyBucket } = await import("./fluid.js");
+
+  let takeoverGoal: unknown = null;
+  let clearedAfterTakeover = 0;
+  let equippedAfterTakeover = 0;
+  let activatedAfterTakeover = 0;
+  let takeoverActive = false;
+
+  const sourcePos = new Vec3(3, 64, 0);
+  const bot: any = {
+    username: "TestBot",
+    food: 20,
+    heldItem: { name: "iron_sword" },
+    game: { dimension: "minecraft:overworld" },
+    registry: (await import("minecraft-data")).default("1.21.4"),
+    entity: { position: new Vec3(0, 64, 0), velocity: new Vec3(0, 0, 0), onGround: true },
+    inventory: {
+      items: () => [
+        { name: "bucket", count: 1 },
+        { name: "water_bucket", count: 1 },
+      ],
+    },
+    findBlock: () => ({ name: "lava", metadata: 0, position: sourcePos }),
+    blockAt: (p: any) => {
+      if (p.x === 3 && p.y === 64 && p.z === 0) return { name: "lava", metadata: 0, position: p, boundingBox: "empty" };
+      if (p.y < 64) return { name: "stone", metadata: 0, position: p, boundingBox: "block" };
+      return { name: "air", metadata: 0, position: p, boundingBox: "empty" };
+    },
+    pathfinder: {
+      goal: null,
+      setMovements: () => {},
+      setGoal: (g: unknown) => {
+        if (takeoverActive && g === null) clearedAfterTakeover++;
+        bot.pathfinder.goal = g;
+      },
+      stop: () => {},
+      goto: async () => {
+        // Reactive flee claims movement while the bot is within 3 blocks of the source.
+        bot.entity.position = new Vec3(1, 64, 0);
+        takeoverActive = true;
+        bumpNavGeneration(bot);
+        takeoverGoal = { kind: "flee" };
+        bot.pathfinder.goal = takeoverGoal;
+        throw new Error("GoalChanged");
+      },
+    },
+    equip: async () => {
+      if (takeoverActive) equippedAfterTakeover++;
+    },
+    lookAt: async () => {},
+    activateItem: () => {
+      if (takeoverActive) activatedAfterTakeover++;
+    },
+    on: () => {},
+    removeListener: () => {},
+  };
+
+  const fillScope = captureNavigationScope(bot);
+  await withNavigationScope(fillScope, () => fillBucket(bot, "lava"));
+  assert.equal(clearedAfterTakeover, 0, "fillBucket must not setGoal(null) on the takeover owner");
+  assert.equal(equippedAfterTakeover, 0, "fillBucket must not equip a bucket after takeover");
+  assert.equal(activatedAfterTakeover, 0, "fillBucket must not activateItem after takeover");
+  assert.equal(bot.pathfinder.goal, takeoverGoal);
+
+  // Reset and verify emptyBucket when dist > 4 triggers safeGoto and takeover lands within 4.5 blocks of target.
+  takeoverActive = false;
+  bot.entity.position = new Vec3(8, 64, 0);
+  bot.pathfinder.goto = async () => {
+    bot.entity.position = new Vec3(2, 64, 0);
+    takeoverActive = true;
+    bumpNavGeneration(bot);
+    takeoverGoal = { kind: "come" };
+    bot.pathfinder.goal = takeoverGoal;
+    throw new Error("GoalChanged");
+  };
+  const emptyScope = captureNavigationScope(bot);
+  await withNavigationScope(emptyScope, () => emptyBucket(bot, { x: 0, y: 64, z: 0 }));
+  assert.equal(clearedAfterTakeover, 0, "emptyBucket must not setGoal(null) on the takeover owner");
+  assert.equal(equippedAfterTakeover, 0, "emptyBucket must not equip a bucket after takeover");
+  assert.equal(activatedAfterTakeover, 0, "emptyBucket must not activateItem after takeover");
+  assert.equal(bot.pathfinder.goal, takeoverGoal);
+});
+
+test("overlapping holdHands windows never shrink the deadline or re-enable autoEat early", async () => {
+  const { holdHands, handsBusy } = await import("./fluid.js");
+  let autoEatEnabled = true;
+  const bot: any = {
+    autoEat: {
+      disableAuto: () => {
+        autoEatEnabled = false;
+      },
+      enableAuto: () => {
+        autoEatEnabled = true;
+      },
+    },
+  };
+
+  holdHands(bot, 45);
+  await new Promise((r) => setTimeout(r, 15));
+  holdHands(bot, 110);
+  // Also ensure a tiny holdHands does not shrink the 110ms window.
+  holdHands(bot, 10);
+
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(handsBusy(bot), true, "longer holdHands window must still be active");
+  assert.equal(autoEatEnabled, false, "earlier timer must not re-enable autoEat while handsBusy is still true");
+
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(handsBusy(bot), false);
+  assert.equal(autoEatEnabled, true);
+});
