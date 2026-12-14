@@ -4,9 +4,8 @@ import type { Skill, SkillResult } from "./types.js";
 import pkg from "mineflayer-pathfinder";
 const { goals } = pkg;
 import mcDataLoader from "minecraft-data";
-import { withdrawStash } from "./stash.js";
 import { classifyWithdraw, nothingToSmeltMessage, type WithdrawOutcome } from "./smelt-advice.js";
-import { baseMoves } from "../bot/navigation.js";
+import { baseMoves, ownsCurrentNavigation } from "../bot/navigation.js";
 import { placeFurnaceNearBot } from "./furnace-table.js";
 
 /** Items that can be smelted: input → output name. */
@@ -72,7 +71,8 @@ export const smeltOresSkill: Skill = {
     // smelt. Withdraw what the team already mined (the stash is the intended
     // hand-off mechanism — not a cheat).
     const stashPos = params?.stashPos as { x: number; y: number; z: number } | undefined;
-    if (stashPos && !signal.aborted) {
+    if (stashPos && !signal.aborted && ownsCurrentNavigation(bot)) {
+      const { withdrawStash } = await import("./stash.js");
       // TIME BUDGET: each withdrawStash re-walks to the stash (safeGoto up to
       // 30s). Looping all 6 ore + 2 fuel types when the stash is EMPTY (common —
       // ore production is low) meant 8 x 30s ≈ 240s → the skill watchdog fired
@@ -84,7 +84,7 @@ export const smeltOresSkill: Skill = {
       const haveSmeltable = Object.keys(SMELT_RECIPES).some((n) => countInv(n) > 0);
       if (!haveSmeltable) {
         for (const ore of ["raw_iron", "iron_ore", "raw_copper", "copper_ore", "raw_gold", "gold_ore"]) {
-          if (!budgetLeft()) break;
+          if (!budgetLeft() || signal.aborted || !ownsCurrentNavigation(bot)) break;
           try {
             // withdrawStash RETURNS a message, it does not throw, so this catch
             // never fired and the result was discarded. Neither "Withdrew Nx
@@ -107,7 +107,7 @@ export const smeltOresSkill: Skill = {
       const haveFuel = FUEL_ITEMS.some((n) => countInv(n) > 0);
       if (!haveFuel) {
         for (const fuel of ["coal", "charcoal"]) {
-          if (!budgetLeft()) break;
+          if (!budgetLeft() || signal.aborted || !ownsCurrentNavigation(bot)) break;
           try {
             await withdrawStash(bot, stashPos, fuel, 16);
           } catch {
@@ -179,8 +179,15 @@ export const smeltOresSkill: Skill = {
           }),
       });
 
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "smelt_ores yielded after movement changed hands." };
+    }
+
     if (!furnaceBlock) {
       const placed = await placeFurnaceHere();
+      if (!ownsCurrentNavigation(bot)) {
+        return { success: false, message: "smelt_ores yielded after movement changed hands." };
+      }
       if (!("position" in placed)) return placed;
       furnaceBlock = placed;
     }
@@ -189,6 +196,7 @@ export const smeltOresSkill: Skill = {
     // out of reach just converts a walk failure into an openFurnace timeout)
     setMovements(bot);
     for (let approach = 0; approach < 2; approach++) {
+      if (!ownsCurrentNavigation(bot) || signal.aborted) break;
       try {
         await gotoTimed(
           bot,
@@ -198,7 +206,11 @@ export const smeltOresSkill: Skill = {
       } catch {
         /* distance check decides whether to walk again */
       }
-      if (bot.entity.position.distanceTo(furnaceBlock.position) <= 4) break;
+      if (!ownsCurrentNavigation(bot) || bot.entity.position.distanceTo(furnaceBlock.position) <= 4) break;
+    }
+
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "smelt_ores yielded after movement changed hands." };
     }
 
     // Run 788: Forge walked toward a furnace twelve blocks away five times,
@@ -253,7 +265,37 @@ export const smeltOresSkill: Skill = {
         const name = (i: { name?: string; count?: number } | null) => (i ? `${i.name}x${i.count}` : "-");
         return `in=${name(f.inputItem())} fuel=${name(f.fuelItem())} out=${name(f.outputItem())}`;
       };
+      if (!ownsCurrentNavigation(bot)) break;
+      const anchorPos = furnaceBlock?.position;
       try {
+        // Make room BEFORE opening the furnace: depositStash walks to stashPos
+        // and opens chest windows, which closes any open furnace container on
+        // the server and leaves the bot out of reach of the furnace unless we
+        // bank first and walk back before openFurnace.
+        if (bot.inventory.emptySlotCount() < 2) {
+          console.log(
+            `[Skill] ${bot.username}: furnace work with ${bot.inventory.emptySlotCount()} free slots — banking first`,
+          );
+          if (stashPos && ownsCurrentNavigation(bot)) {
+            const { depositStash } = await import("./stash.js");
+            const keep = [
+              { name: "raw_", minCount: 64 },
+              { name: "coal", minCount: 32 },
+              { name: "pickaxe", minCount: 1 },
+              { name: "sword", minCount: 1 },
+              { name: "food", minCount: 4 },
+            ];
+            await depositStash(bot, stashPos, keep).catch(() => {});
+            if (!ownsCurrentNavigation(bot) || signal.aborted) break;
+            if (anchorPos && bot.entity.position.distanceTo(anchorPos) > 4) {
+              setMovements(bot);
+              await gotoTimed(bot, new goals.GoalNear(anchorPos.x, anchorPos.y, anchorPos.z, 2), 20000).catch(() => {});
+              if (!ownsCurrentNavigation(bot) || signal.aborted) break;
+            }
+          }
+          console.log(`[Skill] ${bot.username}: ${bot.inventory.emptySlotCount()} free slots after banking`);
+        }
+
         // Re-find furnace (might have shifted from furnace to lit_furnace)
         furnaceBlock = bot.findBlock({
           matching: (b) => b.name === "furnace" || b.name === "lit_furnace",
@@ -269,43 +311,40 @@ export const smeltOresSkill: Skill = {
         // openFurnace blocks forever if the furnace GUI never opens (block not
         // truly reachable/loaded) — this hung smelt_ores to the 240s watchdog
         // repeatedly, producing 0 ingots. Bound it so it fails fast and the
-        // batch is skipped (caught below).
+        // batch is skipped (caught below), clearing the race timer on settlement.
         step = "open";
+        let openTimer: ReturnType<typeof setTimeout> | undefined;
+        let openExpired = false;
+        const openPromise = bot.openFurnace(furnaceBlock);
+        openPromise
+          .then((lateFurnace) => {
+            if (openExpired && ownsCurrentNavigation(bot) && !signal.aborted && bot.currentWindow === lateFurnace) {
+              try {
+                lateFurnace.close();
+              } catch {
+                /* ignore late close failure */
+              }
+            }
+          })
+          .catch(() => {});
         const furnace = (await Promise.race([
-          bot.openFurnace(furnaceBlock),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("openFurnace timeout")), 10000)),
-        ])) as Awaited<ReturnType<typeof bot.openFurnace>>;
+          openPromise,
+          new Promise((_, rej) => {
+            openTimer = setTimeout(() => {
+              openExpired = true;
+              rej(new Error("openFurnace timeout"));
+            }, 10000);
+            openTimer.unref?.();
+          }),
+        ]).finally(() => {
+          if (openTimer !== undefined) clearTimeout(openTimer);
+        })) as Awaited<ReturnType<typeof bot.openFurnace>>;
+        // An open that outlives takeover is not ours to close; Mineflayer
+        // resolves pending opens using the next windowOpen event.
+        const canUseFurnace = () => ownsCurrentNavigation(bot) && !signal.aborted && bot.currentWindow === furnace;
+        if (!canUseFurnace()) break;
         openFurnaceRef = furnace;
         step = "opened";
-
-        // Make room before touching the furnace.
-        //
-        // Run 765: "[Skill] Smelt error: Error: destination full" twice, and
-        // the gear step reported "1 ingots and 3 raw iron - smelting" then
-        // "1 ingots after smelting", so the raw iron came back unsmelted and
-        // Forge went on dying with no armour. The unjam below cannot work with
-        // a full pack: takeOutput has nowhere to put the ingots, so it throws,
-        // the furnace stays jammed, and putInput then fails for the same
-        // reason. Banking a few stacks first is what the reclaim needs.
-        if (bot.inventory.emptySlotCount() < 2) {
-          console.log(
-            `[Skill] ${bot.username}: furnace work with ${bot.inventory.emptySlotCount()} free slots — banking first`,
-          );
-          if (stashPos) {
-            const { depositStash } = await import("./stash.js");
-            // Keep what this skill is here to use: the ores, the fuel and the
-            // tools. Everything else can go in the chest.
-            const keep = [
-              { name: "raw_", minCount: 64 },
-              { name: "coal", minCount: 32 },
-              { name: "pickaxe", minCount: 1 },
-              { name: "sword", minCount: 1 },
-              { name: "food", minCount: 4 },
-            ];
-            await depositStash(bot, stashPos, keep).catch(() => {});
-          }
-          console.log(`[Skill] ${bot.username}: ${bot.inventory.emptySlotCount()} free slots after banking`);
-        }
 
         // Clear jammed slots first. "destination full" killed the 10-raw-iron
         // batch in run 367: the shared village furnace held someone's old
@@ -316,9 +355,11 @@ export const smeltOresSkill: Skill = {
         try {
           step = "reclaim-output";
           if (furnace.outputItem()) await furnace.takeOutput();
+          if (!canUseFurnace()) break;
           step = "reclaim-input";
           const jammedInput = furnace.inputItem();
           if (jammedInput && jammedInput.name !== batch.itemName) await furnace.takeInput();
+          if (!canUseFurnace()) break;
           const jammedFuel = furnace.fuelItem();
           if (jammedFuel && !FUEL_ITEMS.includes(jammedFuel.name)) await furnace.takeFuel();
         } catch (e) {
@@ -328,6 +369,8 @@ export const smeltOresSkill: Skill = {
             `[Skill] ${bot.username}: furnace reclaim failed (${(e as Error).message}) with ${bot.inventory.emptySlotCount()} free slots`,
           );
         }
+
+        if (!canUseFurnace()) break;
 
         // Only put in what the slot can still hold.
         //
@@ -360,6 +403,7 @@ export const smeltOresSkill: Skill = {
               `[Skill] ${bot.username}: fuel slot holds ${inFuelSlot.name}x${inFuelSlot.count} and this load brings ${fuelItem.name}; taking the ${inFuelSlot.name} back first`,
             );
             await furnace.takeFuel().catch(() => {});
+            if (!canUseFurnace()) break;
             step = "putFuel";
           }
           const fuelNeeded =
@@ -369,6 +413,8 @@ export const smeltOresSkill: Skill = {
           if (put > 0) await furnace.putFuel(fuelItem.type, null, put);
           else console.log(`[Skill] ${bot.username}: fuel slot already full, smelting on what is in there`);
         }
+
+        if (!canUseFurnace()) break;
 
         // Put ores in input
         step = "putInput";
@@ -388,26 +434,40 @@ export const smeltOresSkill: Skill = {
         const waitMs = Math.min(batch.count * 10500 + 3000, 120000);
         const startTime = Date.now();
 
-        while (Date.now() - startTime < waitMs && !signal.aborted) {
-          await new Promise((r) => setTimeout(r, 2500));
+        while (Date.now() - startTime < waitMs && canUseFurnace()) {
+          let pollTimer: ReturnType<typeof setTimeout> | undefined;
+          await new Promise<void>((r) => {
+            pollTimer = setTimeout(r, 2500);
+          });
+          if (pollTimer !== undefined) clearTimeout(pollTimer);
+          if (!canUseFurnace()) break;
           const output = furnace.outputItem();
           if (output && output.count >= batch.count) break;
         }
 
-        // Take output
-        const output = furnace.outputItem();
-        if (output) {
-          await furnace.takeOutput();
-          smelted += output.count;
-          results.push(`${output.count}x ${batch.output}`);
+        if (canUseFurnace()) {
+          // Take output
+          const output = furnace.outputItem();
+          if (output) {
+            await furnace.takeOutput();
+            smelted += output.count;
+            results.push(`${output.count}x ${batch.output}`);
+          }
         }
-
-        furnace.close();
       } catch (err) {
         console.log(
           `[Skill] ${bot.username}: smelt error at step "${step}" on ${batch.count}x ${batch.itemName}: ${err} | furnace ${slotState()} | pack ${bot.inventory.emptySlotCount()} free`,
         );
         continue;
+      } finally {
+        if (openFurnaceRef && bot.currentWindow === openFurnaceRef) {
+          try {
+            openFurnaceRef.close();
+          } catch {
+            /* ignore close failure */
+          }
+          openFurnaceRef = null;
+        }
       }
     }
 
@@ -423,7 +483,7 @@ export const smeltOresSkill: Skill = {
     // gold=false" all hour, and craft_gear withdraws ingots from the stash by
     // design. A smelter that keeps its output turns a team supply into one
     // bot's pocket money.
-    if (stashPos && !signal.aborted) {
+    if (stashPos && !signal.aborted && ownsCurrentNavigation(bot)) {
       const { depositStash } = await import("./stash.js");
       const keep = [
         { name: "iron_ingot", minCount: 8 },

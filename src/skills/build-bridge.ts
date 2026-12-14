@@ -1,6 +1,6 @@
-import type { Bot } from "mineflayer";
 import type { Skill, SkillResult } from "./types.js";
 import { Vec3 } from "vec3";
+import { holdManualNavigationKeys, ownsCurrentNavigation } from "../bot/navigation.js";
 
 const MAX_BRIDGE_LENGTH = 30;
 
@@ -19,6 +19,27 @@ const BRIDGE_BLOCKS = [
   "cherry_planks",
   "mangrove_planks",
 ];
+
+const NON_SOLID_GAP_BLOCKS = new Set([
+  "air",
+  "cave_air",
+  "void_air",
+  "water",
+  "flowing_water",
+  "lava",
+  "flowing_lava",
+  "bubble_column",
+  "short_grass",
+  "tall_grass",
+  "seagrass",
+  "tall_seagrass",
+  "kelp",
+  "kelp_plant",
+  "fern",
+  "large_fern",
+  "vine",
+  "snow",
+]);
 
 export const buildBridgeSkill: Skill = {
   name: "build_bridge",
@@ -40,6 +61,10 @@ export const buildBridgeSkill: Skill = {
       return { success: false, message: "Need building blocks for a bridge! Get cobblestone or planks first." };
     }
 
+    if (!ownsCurrentNavigation(bot)) {
+      return { success: false, message: "build_bridge yielded after movement changed hands." };
+    }
+
     // Determine direction from bot's facing
     const forward = getCardinalDirection(bot.entity.yaw);
     const dirStr = dirName(forward);
@@ -53,12 +78,20 @@ export const buildBridgeSkill: Skill = {
     });
 
     let placed = 0;
+    let yieldedOnTakeover = false;
 
-    // Sneak to avoid falling off edges
-    bot.setControlState("sneak", true);
+    // Lease sneak via holdManualNavigationKeys so bumpNavGeneration releases it
+    // synchronously on survival flee / drown-rescue takeover and stale cleanup
+    // never clobbers the successor owner's controls.
+    const releaseSneak = holdManualNavigationKeys(bot, "sneak");
 
     try {
       for (let step = 0; step < MAX_BRIDGE_LENGTH && !signal.aborted; step++) {
+        if (!ownsCurrentNavigation(bot)) {
+          yieldedOnTakeover = true;
+          break;
+        }
+
         const pos = bot.entity.position.floored();
         const nextPos = pos.offset(forward.x, 0, forward.z);
         const belowNext = nextPos.offset(0, -1, 0);
@@ -66,37 +99,55 @@ export const buildBridgeSkill: Skill = {
 
         // If solid ground ahead and we've bridged some distance, we're done
         const belowNextBlock = bot.blockAt(belowNext);
-        if (placed > 2 && belowNextBlock && isSolid(belowNextBlock.name)) {
+        if (placed > 2 && belowNextBlock && isSolidBridgeSupport(belowNextBlock)) {
           break;
         }
 
         // Check if the next position is blocked by a wall
         const nextBlock = bot.blockAt(nextPos);
-        if (nextBlock && isSolid(nextBlock.name)) {
+        if (nextBlock && isSolidBridgeSupport(nextBlock)) {
           break;
         }
 
         // If there's no ground below the next position, place a block
-        if (!belowNextBlock || !isSolid(belowNextBlock.name)) {
+        if (!belowNextBlock || !isSolidBridgeSupport(belowNextBlock)) {
           const bridgeItem = bot.inventory.items().find((i) => BRIDGE_BLOCKS.includes(i.name));
           if (!bridgeItem) break;
 
           const currentBelow = bot.blockAt(belowCurrent);
-          if (!currentBelow || !isSolid(currentBelow.name)) {
+          if (!currentBelow || !isSolidBridgeSupport(currentBelow)) {
             // Can't place without a reference block under our feet
             break;
           }
 
           try {
             await bot.equip(bridgeItem, "hand");
+            if (!ownsCurrentNavigation(bot) || signal.aborted) {
+              yieldedOnTakeover = !ownsCurrentNavigation(bot);
+              break;
+            }
             await bot.lookAt(belowNext.offset(0.5, 0.5, 0.5));
+            if (!ownsCurrentNavigation(bot) || signal.aborted) {
+              yieldedOnTakeover = !ownsCurrentNavigation(bot);
+              break;
+            }
+            let placeTimer: ReturnType<typeof setTimeout> | undefined;
             const ok = await Promise.race([
               bot
                 .placeBlock(currentBelow, forward)
                 .then(() => true)
                 .catch(() => false),
-              new Promise<boolean>((r) => setTimeout(() => r(false), 2000)),
-            ]);
+              new Promise<boolean>((r) => {
+                placeTimer = setTimeout(() => r(false), 2000);
+                placeTimer.unref?.();
+              }),
+            ]).finally(() => {
+              if (placeTimer !== undefined) clearTimeout(placeTimer);
+            });
+            if (!ownsCurrentNavigation(bot)) {
+              yieldedOnTakeover = true;
+              break;
+            }
             if (ok) {
               placed++;
             } else {
@@ -107,10 +158,22 @@ export const buildBridgeSkill: Skill = {
           }
         }
 
-        // Walk forward one block
-        bot.setControlState("forward", true);
-        await bot.waitForTicks(5);
-        bot.setControlState("forward", false);
+        if (!ownsCurrentNavigation(bot) || signal.aborted) {
+          yieldedOnTakeover = !ownsCurrentNavigation(bot);
+          break;
+        }
+
+        // Walk forward one block using a leased manual key
+        const releaseForward = holdManualNavigationKeys(bot, "forward");
+        try {
+          await bot.waitForTicks(5);
+        } finally {
+          releaseForward();
+        }
+        if (!ownsCurrentNavigation(bot) || signal.aborted) {
+          yieldedOnTakeover = !ownsCurrentNavigation(bot);
+          break;
+        }
         await bot.waitForTicks(3);
 
         if (step % 3 === 0) {
@@ -124,8 +187,18 @@ export const buildBridgeSkill: Skill = {
         }
       }
     } finally {
-      bot.setControlState("sneak", false);
-      bot.setControlState("forward", false);
+      releaseSneak();
+    }
+
+    if (yieldedOnTakeover) {
+      return {
+        success: placed > 0,
+        message:
+          placed > 0
+            ? `Placed ${placed} bridge blocks heading ${dirStr} before yielding after movement changed hands.`
+            : "build_bridge yielded after movement changed hands.",
+        stats: { blocksPlaced: placed },
+      };
     }
 
     if (placed === 0) {
@@ -143,8 +216,10 @@ export const buildBridgeSkill: Skill = {
   },
 };
 
-function isSolid(name: string): boolean {
-  return name !== "air" && name !== "water" && name !== "lava" && name !== "short_grass" && name !== "tall_grass";
+export function isSolidBridgeSupport(block: { name: string; boundingBox?: string }): boolean {
+  if (NON_SOLID_GAP_BLOCKS.has(block.name)) return false;
+  if (block.boundingBox !== undefined && block.boundingBox !== "block") return false;
+  return true;
 }
 
 function getCardinalDirection(yaw: number): Vec3 {
