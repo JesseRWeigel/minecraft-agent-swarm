@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { createGeneratedCandidate, promoteGeneratedCandidate, recordGeneratedVerification } from "./generated-store.js";
 import { loadApprovedGeneratedSkills, verifyGeneratedCandidate } from "./generated-runtime.js";
+import { bumpNavGeneration } from "../bot/navigation.js";
 import { clearGeneratedSkills, skillRegistry } from "./registry.js";
 
 async function approvedFixture(policyHash = "policy-v1") {
@@ -161,5 +162,50 @@ test("verification records the runner policy and exact candidate hash", async ()
     assert.equal(verification.policyHash, "current-policy");
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("generatedSkill teardown does not clear pathfinder goal or stop digging after movement changes hands", async () => {
+  const f = await approvedFixture();
+  let goalsCleared = 0;
+  let digsStopped = 0;
+  const bot: any = {
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    pathfinder: {
+      setGoal: (g: unknown) => {
+        if (g === null) goalsCleared++;
+      },
+      stop: () => {},
+    },
+    stopDigging: () => {
+      digsStopped++;
+    },
+  };
+  try {
+    await loadApprovedGeneratedSkills({
+      enabled: true,
+      root: f.root,
+      policyHash: "policy-v1",
+      bwrapPath: "/fixture/bwrap",
+      nodePath: "/fixture/node",
+      runner: async () => {
+        // Movement changes hands (e.g. reactive flee) right before the sandbox runner returns and triggers finally cleanup.
+        bumpNavGeneration(bot);
+        return {
+          success: true,
+          value: "done",
+          requests: 1,
+          sha256: f.candidate.sha256,
+          policyHash: "policy-v1",
+        };
+      },
+    });
+    const result = await skillRegistry.get("approvedFixture")!.execute(bot, {}, new AbortController().signal, () => {});
+    assert.equal(result.success, true);
+    assert.equal(goalsCleared, 0, "generatedSkill finally teardown must not clear a newer owner's pathfinder goal");
+    assert.equal(digsStopped, 0, "generatedSkill finally teardown must not stop a newer owner's dig");
+  } finally {
+    clearGeneratedSkills();
+    await rm(f.root, { recursive: true, force: true });
   }
 });
