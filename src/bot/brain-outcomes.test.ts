@@ -8,6 +8,7 @@ import { Vec3 } from "vec3";
 import { EpisodeEventRecorder, setEpisodeEventRecorderForTests } from "../data/episode-events.js";
 import { BotBrain } from "./brain.js";
 import { formatCoordinationAdvice } from "./bulletin.js";
+import type { TrajectoryEntryInput } from "./trajectory.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -464,5 +465,50 @@ test("interruption clears a claim and an older completion cannot clear a newer o
       old.resolve("Mined 1 iron ore.");
       await first;
     }
+  }
+});
+
+test("strategic walk checks current danger and preserves its proposal and one terminal outcome", async () => {
+  for (const scenario of ["safe", "flee", "role-denied", "skill-busy", "paused"] as const) {
+    const { brain, recorder } = setup();
+    brain.roleConfig.allowedActions = scenario === "role-denied" ? ["go_to"] : ["go_to", "flee"];
+    brain.skillRunning = () => scenario === "skill-busy";
+    const decisions = deferred<{ thought: string; action: string; params: Record<string, number> }>();
+    const dispatched: string[] = [];
+    brain.actionExecutor = async (_bot: unknown, action: string) => {
+      dispatched.push(action);
+      return "Finished action.";
+    };
+    const trajectories: TrajectoryEntryInput[] = [];
+    const pending = decisions.promise.then((decision) =>
+      brain.recordStrategicDecision(
+        { ...decision, metadata: { requestId: "navigation-request" } },
+        (entry: TrajectoryEntryInput) => trajectories.push(entry),
+      ),
+    );
+    brain.bot.health = 6;
+    brain.hostileWithin = (radius: number) => {
+      assert.equal(radius, 16);
+      return scenario !== "safe";
+    };
+    brain.paused = scenario === "paused";
+    decisions.resolve({ thought: "walk east", action: "go_to", params: { x: 12, y: 64, z: 0 } });
+    await pending;
+
+    assert.deepEqual(dispatched, scenario === "flee" ? ["flee"] : scenario === "safe" ? ["go_to"] : [], scenario);
+    assert.equal(trajectories.length, 1, scenario);
+    const [trajectory] = trajectories;
+    assert.equal(trajectory.decision.action, "go_to", scenario);
+    assert.deepEqual(trajectory.decision.params, { x: 12, y: 64, z: 0 }, scenario);
+    assert.equal(trajectory.requestId, "navigation-request", scenario);
+    if (scenario === "role-denied" || scenario === "skill-busy") {
+      assert.equal(trajectory.outcome.status, "blocked", scenario);
+      assert.equal(trajectory.outcome.reasonCode, "strategic_live_threat_gate", scenario);
+    }
+    if (scenario === "paused") assert.equal(trajectory.outcome.reasonCode, "brain_paused", scenario);
+    const terminals = payloads(recorder).filter(({ event }) => event.kind === "action_finished");
+    assert.equal(terminals.length, 1, scenario);
+    assert.equal(terminals[0].event.actionId, trajectory.actionId, scenario);
+    assert.equal(terminals[0].event.requestId, trajectory.requestId, scenario);
   }
 });
