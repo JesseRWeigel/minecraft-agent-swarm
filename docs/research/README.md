@@ -175,11 +175,27 @@ bounded observe/look/move/dig interface and its qualification gates.
 [Bounded relay diagnostics](bridge-diagnostics.md) now preserve failure operation,
 errno and buffer/EOF state without packet contents. One new no-action game passed;
 the intermittent shutdown cause is still unknown. The strict offline model-action
-parser is implemented and tested; the stateful broker and model hookup remain next.
+parser is implemented and tested; the stateful broker and model hookup are tracked separately below.
 
 ### Bounded action session
 
 The [stateful action executor](model-action-session.md) now enforces ordering,
 concurrency, target checks, action/session deadlines and cancellation in offline
-tests. Its bounded observations are advisory. Game/pipe integration remains next;
-no model calls or new gameplay results are claimed.
+tests. Its bounded observations are advisory.
+
+### Scripted actions through the game interface
+
+The [scripted oak trial](scripted-oak-qualification.md) qualified a seven-request
+sequence through the dedicated action pipe: one oak log collected in a 4.047-second
+action exchange, confirmed by server-side inventory and block evidence. A same-source
+stationary control collected nothing. A [deadline-limited trial](scripted-deadline-qualification.md)
+retained partial evidence and correctly produced no score. The
+[socket-shutdown follow-up](socket-close-qualification.md) verified clean shutdown
+with real loopback regressions and isolated scripted controls.
+
+The [bounded Ollama adapter](ollama-adapter.md) has fake-server coverage for
+timeouts, cancellation and token accounting. The [first model pilot](first-model-pilot-protocol.md)
+is a protocol, not a completed proof of model-selected collection. The optional
+[typed decision model comparison](typed-decision-models.md) has not been evaluated.
+These are infrastructure results; they do not demonstrate model learning, cost
+savings, or robotics transfer.
