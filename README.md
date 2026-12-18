@@ -12,7 +12,7 @@ The goal is to earn every non-recipe advancement in Minecraft Java 1.21.4. The b
 
 The [advancement ledger](https://jesseweigel.com/minecraft-advancements) records **42 of 122 advancements** as of September 28, 2026. It is a dated snapshot from Paper's advancement files, not a live counter. The [project page](https://jesseweigel.com/workshop/minecraft-agent-swarm) has devlogs and historical session stats.
 
-Bots earn advancements in-game: no item handouts or teleport rescues. The recorded survival run did keep `keepInventory` on so a death didn't wipe the bot's gear. Bots respawn where the server puts them and can set their own respawn point with a bed.
+Bots earn advancements in-game: no item handouts or teleport rescues. The historical advancement run documented `keepInventory` as its one concession, so deaths there did not wipe a bot's gear. Bots respawn where the server puts them and can set their own respawn point with a bed.
 
 | Bot | Looks after | Home radius |
 | --- | --- | ---: |
