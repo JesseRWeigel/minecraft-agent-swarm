@@ -70,3 +70,12 @@ test("advancement report orders everyone credited by completion time, with unkno
   assert.equal(report.entries[0].earnedAt, "2026-01-01 10:00:00 +0000");
   assert.deepEqual(report.entries[0].by, ["Atlas", "Blade", "Forge", "Flora", "Mason"]);
 });
+
+test("advancement report only credits explicitly completed advancement records", () => {
+  const report = reportFor({
+    "minecraft:story/root": { done: "false", criteria: { test: "2026-01-01 09:00:00 +0000" } },
+    "minecraft:story/upgrade_tools": null,
+  });
+  assert.equal(report.earned, 1);
+  assert.equal(report.entries[0].id, "story/mine_stone");
+});

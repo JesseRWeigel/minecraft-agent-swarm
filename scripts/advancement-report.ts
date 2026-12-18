@@ -55,10 +55,10 @@ for (const b of BOT_ROSTER.map((r) => r.name)) {
   if (!fs.existsSync(file)) continue;
   const data = JSON.parse(fs.readFileSync(file, "utf8")) as Record<
     string,
-    { done?: boolean; criteria?: Record<string, string> }
+    { done?: unknown; criteria?: Record<string, string> } | null
   >;
   for (const [rawId, v] of Object.entries(data)) {
-    if (!rawId.startsWith("minecraft:") || !v.done) continue;
+    if (!rawId.startsWith("minecraft:") || v?.done !== true) continue;
     const id = rawId.slice("minecraft:".length);
     if (!getAdvancement(id)) continue;
     let earliest: RecordedTime | undefined;
