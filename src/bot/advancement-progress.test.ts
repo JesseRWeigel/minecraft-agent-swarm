@@ -95,23 +95,54 @@ test("a missing file is genuinely zero, not a fallback", () => {
   assert.deepEqual(readEarned("NeverJoined", "server"), new Set());
 });
 
-test("a malformed file falls back to the last good read rather than to zero", async () => {
+async function withProgressFile(run: (dir: string, write: (value: string) => void) => void) {
   const fs = await import("node:fs");
   const os = await import("node:os");
   const path = await import("node:path");
-  const { offlineUUID } = await import("./advancement-progress.js");
-
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-"));
-  fs.writeFileSync(path.join(dir, "server.properties"), "level-name=w\n");
-  const advDir = path.join(dir, "w", "advancements");
-  fs.mkdirSync(advDir, { recursive: true });
-  const file = path.join(advDir, `${offlineUUID("Torn")}.json`);
+  try {
+    fs.writeFileSync(path.join(dir, "server.properties"), "level-name=w\n");
+    const advDir = path.join(dir, "w", "advancements");
+    fs.mkdirSync(advDir, { recursive: true });
+    const file = path.join(advDir, `${offlineUUID("Torn")}.json`);
+    run(dir, (value) => fs.writeFileSync(file, value));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
 
-  fs.writeFileSync(file, JSON.stringify({ "minecraft:story/root": { done: true } }));
-  assert.deepEqual(readEarned("Torn", dir), new Set(["story/root"]), "baseline good read");
+test("a torn JSON read falls back to the last good read rather than to zero", () =>
+  withProgressFile((dir, write) => {
+    write(JSON.stringify({ "minecraft:story/root": { done: true } }));
+    assert.deepEqual(readEarned("Torn", dir), new Set(["story/root"]));
 
-  fs.writeFileSync(file, '{"minecraft:story/root": {"do'); // truncated mid-flush
-  assert.deepEqual(readEarned("Torn", dir), new Set(["story/root"]), "a truncated read must not report zero progress");
+    write('{"minecraft:story/root": {"do');
+    assert.deepEqual(readEarned("Torn", dir), new Set(["story/root"]));
+  }));
 
-  fs.rmSync(dir, { recursive: true, force: true });
-});
+test("a non-object progress snapshot cannot overwrite the last good read", () =>
+  withProgressFile((dir, write) => {
+    write(JSON.stringify({ "minecraft:story/root": { done: true } }));
+    for (const unexpected of ["null", "[]", '"invalid"']) {
+      assert.deepEqual(readEarned("Torn", dir), new Set(["story/root"]));
+      write(unexpected);
+      assert.deepEqual(readEarned("Torn", dir), new Set(["story/root"]), unexpected);
+      write(JSON.stringify({ "minecraft:story/root": { done: true } }));
+    }
+    write("{}");
+    assert.deepEqual(readEarned("Torn", dir), new Set(), "valid empty progress is not malformed");
+  }));
+
+test("non-boolean completion cannot award server advancement credit", () =>
+  withProgressFile((dir, write) => {
+    write(
+      JSON.stringify({
+        "minecraft:story/root": { done: true },
+        "minecraft:nether/root": { done: "false" },
+        "minecraft:end/root": { done: 1 },
+        "minecraft:story/mine_stone": { done: false },
+        "minecraft:story/upgrade_tools": null,
+      }),
+    );
+    assert.deepEqual(readTeamEarned(["Torn"], dir), new Set(["story/root"]));
+  }));

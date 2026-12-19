@@ -48,7 +48,11 @@ export function readEarned(botName: string, serverDir = "server"): Set<string> {
   const earned = new Set<string>();
   let raw: Record<string, unknown>;
   try {
-    raw = JSON.parse(readFileSync(file, "utf-8"));
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new TypeError("Expected an advancement object");
+    }
+    raw = parsed as Record<string, unknown>;
   } catch (err) {
     // A bot that has never joined genuinely has no file, and has earned nothing.
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return earned;
@@ -62,7 +66,7 @@ export function readEarned(botName: string, serverDir = "server"): Set<string> {
     const id = key.replace(/^minecraft:/, "");
     // Recipe unlocks share the file but are not advancements.
     if (id.startsWith("recipes/")) continue;
-    if (typeof value === "object" && value !== null && (value as { done?: boolean }).done) {
+    if (typeof value === "object" && value !== null && (value as { done?: unknown }).done === true) {
       earned.add(id);
     }
   }
