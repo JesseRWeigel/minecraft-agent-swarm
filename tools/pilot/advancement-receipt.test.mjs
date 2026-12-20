@@ -53,6 +53,7 @@ test("pinned Java save contributes only genuinely completed IDs to an existing r
   const prior = completedJavaAdvancements({ DataVersion: 4189, [stone]: savedStone });
   const later = completedJavaAdvancements({
     DataVersion: 4189, [stone]: savedStone, [tools]: savedTools, [iron]: { ...criterion, done: false },
+    "minecraft:story/root": { done: false },
   });
   assert.deepEqual(scoreAdvancementReceipt(expected, { ...before, completed: prior },
     { ...after, completed: later }), { earned: [tools] });
@@ -64,7 +65,7 @@ test("unversioned, wrong-version or corrupt saves do not become empty or success
     assert.throws(() => completedJavaAdvancements(input), /DataVersion 4189/);
   }
   for (const bad of [null, {}, { ...criterion, done: "true" },
-    { done: true, criteria: {} }, { done: true, criteria: { collected: 1 } }]) {
+    { done: true }, { done: false, criteria: null }, { done: true, criteria: {} }, { done: true, criteria: { collected: 1 } }]) {
     assert.throws(() => completedJavaAdvancements({ DataVersion: 4189, [stone]: bad }), /Malformed/);
   }
   assert.throws(() => completedJavaAdvancements({ DataVersion: 4189, done: savedStone }), /Malformed/);
