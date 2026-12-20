@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\s\S])/;
 const PLAYER = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/;
 const DIGEST = /^[a-f0-9]{64}(?![\s\S])/;
@@ -83,4 +85,51 @@ export function completedJavaAdvancements(save) {
     if (record.done) completed.push(id);
   }
   return completed.sort();
+}
+
+// Trusted run metadata supplies the exact roster and scored catalog. Phase
+// snapshots must come from the independent observer, not the agents.
+export function scoreFreshRosterAdvancementReceipt(expected, before, after) {
+  const { playerUuids, catalog } = expected ?? {};
+  if (
+    !Array.isArray(playerUuids) || playerUuids.length === 0 || playerUuids.length > 128 ||
+    ![...playerUuids].every((id) => typeof id === "string" && PLAYER.test(id)) ||
+    new Set(playerUuids).size !== playerUuids.length ||
+    !Array.isArray(catalog) || catalog.length === 0 || catalog.length > 4096 ||
+    ![...catalog].every((id) => typeof id === "string" && id.length <= 256 && ADVANCEMENT.test(id)) ||
+    new Set(catalog).size !== catalog.length
+  ) {
+    throw new Error("Invalid trusted advancement roster or catalog");
+  }
+  const roster = new Set(playerUuids);
+  const scored = new Set(catalog);
+  const catalogSha256 = createHash("sha256").update(JSON.stringify([...scored].sort())).digest("hex");
+  const index = (snapshots, phase) => {
+    if (!Array.isArray(snapshots) || snapshots.length !== roster.size) {
+      throw new Error(`Missing or extra ${phase} roster evidence`);
+    }
+    const entries = new Map();
+    for (const snapshot of snapshots) {
+      if (!roster.has(snapshot?.playerUuid) || entries.has(snapshot.playerUuid) ||
+          snapshot.catalogSha256 !== catalogSha256) {
+        throw new Error(`Mismatched ${phase} roster or catalog evidence`);
+      }
+      entries.set(snapshot.playerUuid, snapshot);
+    }
+    return entries;
+  };
+  const initial = index(before, "before");
+  const final = index(after, "after");
+  const unique = new Set();
+  const players = [...roster].sort().map((playerUuid) => {
+    const prior = initial.get(playerUuid);
+    const { earned } = scoreAdvancementReceipt({ ...expected, playerUuid }, prior, final.get(playerUuid));
+    if (prior.completed.some((id) => scored.has(id))) {
+      throw new Error("Fresh roster has a previously completed scored advancement");
+    }
+    const scoredEarned = earned.filter((id) => scored.has(id));
+    for (const id of scoredEarned) unique.add(id);
+    return { playerUuid, earned: scoredEarned };
+  });
+  return { earned: [...unique].sort(), players, catalogSha256 };
 }
