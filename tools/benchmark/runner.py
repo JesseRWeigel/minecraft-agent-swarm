@@ -639,7 +639,7 @@ def _write_new_json(path: Path, value: dict[str, Any]) -> None:
         raise BenchmarkError(f"output parent does not exist: {path.parent}")
     payload = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", dir=path.parent
+        prefix=".benchmark-report-", dir=path.parent
     )
     temporary = Path(temporary_name)
     try:
