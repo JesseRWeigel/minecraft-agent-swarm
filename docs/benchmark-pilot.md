@@ -163,3 +163,12 @@ authenticate snapshot provenance, qualify a Minecraft server or provide live
 benchmark results. The future independent collector must establish loaded-world
 identity, read complete player progress, and capture both boundary snapshots
 outside participant control. Do not pass agent output to this comparator.
+
+For an independently captured per-player Java 1.21.4 advancement save,
+`completedJavaAdvancements(JSON.parse(text))` normalizes positive completion
+records into the `completed` list. It rejects malformed records and any
+`DataVersion` other than 4189 instead of silently producing a partial score. Vanilla may omit empty criteria for incomplete records.
+It is not a substitute for a trusted capture, bounded and unambiguous JSON
+decoding, or the observer's run/identity/completeness checks. The caller is
+responsible for pinning the advancement catalog and excluding unscored IDs.
+The archive report is unchanged. The adapter has only synthetic test evidence.
