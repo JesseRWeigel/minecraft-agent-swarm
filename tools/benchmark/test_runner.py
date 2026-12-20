@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1200,6 +1201,27 @@ class RunnerTests(unittest.TestCase):
             )
             self.assertEqual(validate.returncode, 0, validate.stderr)
             self.assertIn("validated", validate.stdout)
+
+    @unittest.skipUnless(hasattr(os, "pathconf"), "requires filesystem name limit")
+    def test_cli_long_valid_output_name_preserves_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as raw:
+            limit = os.pathconf(raw, "PC_NAME_MAX")
+            if not 32 <= limit <= 1024:
+                self.skipTest("no practical filename limit available")
+            output = Path(raw) / ("r" * (limit - 5) + ".json")
+            command = [
+                sys.executable, "-m", "tools.benchmark.runner", "run",
+                "--manifest", str(FIXTURE), "--output", str(output),
+            ]
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            original = output.read_bytes()
+            self.assertEqual(len(json.loads(original)["runs"]), 60)
+            again = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual(again.returncode, 2, again.stderr)
+            self.assertIn("output already exists", again.stderr)
+            self.assertEqual(output.read_bytes(), original)
+            self.assertEqual(list(Path(raw).iterdir()), [output])
 
     @staticmethod
     def write_json(path, value):
