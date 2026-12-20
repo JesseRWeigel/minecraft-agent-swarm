@@ -71,10 +71,11 @@ export function completedJavaAdvancements(save) {
   for (const [id, record] of entries) {
     if (id.length > 256 || !ADVANCEMENT.test(id) || !isRecord(record) ||
         !Object.hasOwn(record, "done") || typeof record.done !== "boolean" ||
-        !Object.hasOwn(record, "criteria") || !isRecord(record.criteria)) {
+        (Object.hasOwn(record, "criteria") && !isRecord(record.criteria))) {
       throw new Error("Malformed advancement save record");
     }
-    const stamps = Object.values(record.criteria);
+    // Java 1.21.4 omits criteria when the codec’s default empty map applies.
+    const stamps = Object.hasOwn(record, "criteria") ? Object.values(record.criteria) : [];
     if (stamps.some((stamp) => typeof stamp !== "string" || stamp.length === 0) ||
         (record.done && stamps.length === 0)) {
       throw new Error("Malformed advancement criteria");
