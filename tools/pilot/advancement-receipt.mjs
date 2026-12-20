@@ -51,3 +51,35 @@ export function scoreAdvancementReceipt(expected, before, after) {
   }
   return { earned: [...final].filter((id) => !initial.has(id)).sort() };
 }
+
+const JAVA_1_21_4_DATA_VERSION = 4189;
+
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Pass decoded, independently collected single-player save data. This
+// translates content only; it cannot establish identity, tick or completeness.
+export function completedJavaAdvancements(save) {
+  if (!isRecord(save) || !Object.hasOwn(save, "DataVersion") ||
+      save.DataVersion !== JAVA_1_21_4_DATA_VERSION) {
+    throw new Error("Expected a Java 1.21.4 advancement save (DataVersion 4189)");
+  }
+  const entries = Object.entries(save).filter(([id]) => id !== "DataVersion");
+  if (entries.length > 4096) throw new Error("Advancement save exceeds record limit");
+  const completed = [];
+  for (const [id, record] of entries) {
+    if (id.length > 256 || !ADVANCEMENT.test(id) || !isRecord(record) ||
+        !Object.hasOwn(record, "done") || typeof record.done !== "boolean" ||
+        !Object.hasOwn(record, "criteria") || !isRecord(record.criteria)) {
+      throw new Error("Malformed advancement save record");
+    }
+    const stamps = Object.values(record.criteria);
+    if (stamps.some((stamp) => typeof stamp !== "string" || stamp.length === 0) ||
+        (record.done && stamps.length === 0)) {
+      throw new Error("Malformed advancement criteria");
+    }
+    if (record.done) completed.push(id);
+  }
+  return completed.sort();
+}
