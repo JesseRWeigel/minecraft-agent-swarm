@@ -59,7 +59,7 @@ jobs:
         run: node --test tools/pilot/protected-rcon-stall.test.mjs
 
       - name: Test oak-log observer and predicate components
-        run: node --test tools/pilot/oak*.test.mjs tools/pilot/advancement-receipt.test.mjs
+        run: node --test tools/pilot/oak*.test.mjs tools/pilot/advancement-receipt.test.mjs tools/pilot/score-advancement-archive.test.mjs
 
       - name: Test offline model action schema
         run: node --test tools/pilot/model-action*.test.mjs

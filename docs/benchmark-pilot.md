@@ -172,3 +172,20 @@ It is not a substitute for a trusted capture, bounded and unambiguous JSON
 decoding, or the observer's run/identity/completeness checks. The caller is
 responsible for pinning the advancement catalog and excluding unscored IDs.
 The archive report is unchanged. The adapter has only synthetic test evidence.
+
+To score a separately collected fresh-roster archive without launching a server,
+run:
+
+```sh
+node tools/pilot/score-advancement-archive.mjs < archive.json
+```
+
+Use UTF-8 JSON (up to 8 MiB) with `schemaVersion: 1`, `expected` (trusted trial
+coordinates, start/end ticks, player UUID roster and scored catalog), and
+`before` and `after` arrays. Each row contains the per-player receipt coordinates,
+the SHA-256 of the sorted catalog encoded as a JSON array, and the vanilla save
+under `save`. The command returns one count of distinct new catalog IDs across
+players and the per-player lists. A complete archive may score zero; incomplete
+or mismatched evidence exits nonzero. Generate this archive from trusted collector
+records, not participant input. The CLI checks consistency only; it does not
+authenticate records or modify the benchmark report or any world.
