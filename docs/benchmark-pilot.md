@@ -149,3 +149,17 @@ Legacy observations can omit this object. The evaluator checks reconciliation,
 not whether the collector listed every participant or enforced the limits live.
 For a matched-budget comparison, the collector must capture all participating
 actors and apply the same aggregate limits to each condition.
+
+### Offline advancement receipt comparison
+
+`tools/pilot/advancement-receipt.mjs` checks two complete server-side
+snapshot records against a separately trusted trial ID, server instance ID,
+loaded-world digest, player UUID, and exact start/end ticks. It returns newly
+earned IDs only. Missing fields, wrong identities, revocations, duplicates, and
+snapshots outside the declared boundary cannot yield a score.
+
+The comparison is synthetic-tested only. It does not collect advancements,
+authenticate snapshot provenance, qualify a Minecraft server or provide live
+benchmark results. The future independent collector must establish loaded-world
+identity, read complete player progress, and capture both boundary snapshots
+outside participant control. Do not pass agent output to this comparator.
