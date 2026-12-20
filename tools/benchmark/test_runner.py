@@ -803,6 +803,50 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchmarkError, "input_tokens"):
                 run_benchmark(root / "experiment.json")
 
+    def test_actor_budget_reconciles_team_usage_without_trusting_a_partial_total(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            observations = json.loads((root / "observations.json").read_text())
+            record = next(
+                record for record in observations["runs"]
+                if record["run_id"] == "iron-pickaxe-coordination-11"
+            )
+            totals = {
+                field: record["metrics"]["inference"][field]
+                for field in ("provider_requests", "input_tokens", "output_tokens")
+            }
+            totals["steps"] = record["steps"]
+            first = {field: count // 2 for field, count in totals.items()}
+            second = {field: count - first[field] for field, count in totals.items()}
+            record["actor_budget"] = {"first": first, "second": second}
+            self.write_json(root / "observations.json", observations)
+            self.rehash_observations(root)
+            rows = run_benchmark(root / "experiment.json")["runs"]
+            row = next(row for row in rows if row["run_id"] == record["run_id"])
+            self.assertEqual(row["status"], "completed")
+            self.assertEqual(row["actor_budget"], record["actor_budget"])
+            record["metrics"]["inference"]["input_tokens"] += 1
+            self.write_json(root / "observations.json", observations)
+            self.rehash_observations(root)
+            rows = run_benchmark(root / "experiment.json")["runs"]
+            row = next(row for row in rows if row["run_id"] == record["run_id"])
+            self.assertEqual(row["status"], "missing_telemetry")
+            self.assertEqual(row["reason_code"], "actor_budget_totals_mismatch")
+            record["actor_budget"].pop("second")
+            record["metrics"]["inference"]["input_tokens"] -= 1
+            self.write_json(root / "observations.json", observations)
+            self.rehash_observations(root)
+            rows = run_benchmark(root / "experiment.json")["runs"]
+            row = next(row for row in rows if row["run_id"] == record["run_id"])
+            self.assertEqual(row["reason_code"], "actor_budget_totals_mismatch")
+            record["actor_budget"]["second"] = second
+            second["steps"] = True
+            self.write_json(root / "observations.json", observations)
+            self.rehash_observations(root)
+            with self.assertRaisesRegex(BenchmarkError, "actor_budget.second.steps"):
+                run_benchmark(root / "experiment.json")
+
     def test_budget_overrun_is_not_counted_as_completion(self):
         report = run_benchmark(FIXTURE)
         row = next(item for item in report["runs"] if item["run_id"] == "navigate-coaching-44")

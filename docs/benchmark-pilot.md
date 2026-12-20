@@ -134,3 +134,18 @@ Historical replay input can exercise evaluation on an immutable observation expo
 For a proposed longer-horizon task, see the [Diamond Return v0
 protocol](research/diamond-return-v0.md). Its separate synthetic witness
 checker is not registered in this evaluator and has no live collector.
+
+
+### Optional per-actor budget receipts
+
+An offline observation may include an `actor_budget` object keyed by actor ID.
+Each receipt contains non-negative integer `steps`, `provider_requests`,
+`input_tokens`, and `output_tokens`. Summed actor counters must match the
+enforced run totals. A mismatch makes the run unscored (missing telemetry);
+a missing field or malformed count makes the observation invalid. Group wall
+time remains a whole-run measurement, not a sum of overlapping actor durations.
+
+Legacy observations can omit this object. The evaluator checks reconciliation,
+not whether the collector listed every participant or enforced the limits live.
+For a matched-budget comparison, the collector must capture all participating
+actors and apply the same aggregate limits to each condition.

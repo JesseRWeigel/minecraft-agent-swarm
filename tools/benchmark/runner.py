@@ -170,6 +170,30 @@ def _budget_measurements_complete(
     )
 
 
+def _actor_budget_matches(
+    raw: Any, steps: int, inference: dict[str, int | float | None]
+) -> bool:
+    """Reconcile optional per-actor counters against the enforced run totals."""
+    actors = _object(raw, "run.actor_budget")
+    if not actors:
+        raise BenchmarkError("run.actor_budget must contain at least one actor")
+    totals = dict.fromkeys(("steps", "provider_requests", "input_tokens", "output_tokens"), 0)
+    for actor, receipt in actors.items():
+        label = f"run.actor_budget.{actor}"
+        if not actor.strip():
+            raise BenchmarkError("run.actor_budget actor IDs must be non-empty")
+        counters = _object(receipt, label)
+        if counters.keys() != totals.keys():
+            raise BenchmarkError(f"{label} must contain exactly {sorted(totals)}")
+        for field, count in counters.items():
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise BenchmarkError(f"{label}.{field} must be a non-negative integer")
+            totals[field] += count
+    return totals.pop("steps") == steps and all(
+        inference[field] == count for field, count in totals.items()
+    )
+
+
 def _budget_failure(
     steps: int,
     metrics: dict[str, dict[str, int | float | None]],
@@ -213,6 +237,9 @@ def _classify(
         raise BenchmarkError("run.model_self_report must be null or a string")
     metrics = _normalize_metrics(run.get("metrics"), "run.metrics")
     steps = _validated_steps(run)
+    actor_totals_match = "actor_budget" not in run or _actor_budget_matches(
+        run["actor_budget"], steps, metrics["inference"]
+    )
     try:
         predicate = evaluate_goal(
             scenario, run.get("initial_state"), run.get("final_state")
@@ -224,6 +251,8 @@ def _classify(
         return "missing_telemetry", "telemetry_incomplete", predicate, metrics
     if not _budget_measurements_complete(metrics):
         return "missing_telemetry", "budget_measurement_missing", predicate, metrics
+    if not actor_totals_match:
+        return "missing_telemetry", "actor_budget_totals_mismatch", predicate, metrics
     if predicate.reason == "missing_observation":
         return "missing_telemetry", "predicate_observation_missing", predicate, metrics
     # Contradictory recovery telemetry cannot prove either success or failure.
@@ -591,6 +620,7 @@ def run_benchmark(manifest_path: Path) -> dict[str, Any]:
                 },
                 "metrics": metrics,
                 "steps": run["steps"],
+                **({"actor_budget": run["actor_budget"]} if "actor_budget" in run else {}),
                 "source_ref": {
                     "observation_sha256": observation_hash,
                     "record_index": index,
