@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { completedJavaAdvancements, scoreAdvancementReceipt } from "./advancement-receipt.mjs";
+import { completedJavaAdvancements, scoreAdvancementReceipt, scoreFreshRosterAdvancementReceipt } from "./advancement-receipt.mjs";
 
 const expected = {
   trialId: "trial-11",
@@ -69,4 +70,58 @@ test("unversioned, wrong-version or corrupt saves do not become empty or success
     assert.throws(() => completedJavaAdvancements({ DataVersion: 4189, [stone]: bad }), /Malformed/);
   }
   assert.throws(() => completedJavaAdvancements({ DataVersion: 4189, done: savedStone }), /Malformed/);
+});
+
+const secondUuid = "12345678-0000-4000-8000-000000000002";
+const roster = { ...expected, playerUuids: [secondUuid, expected.playerUuid], catalog: [tools, stone] };
+const catalogSha256 = createHash("sha256").update(JSON.stringify([stone, tools])).digest("hex");
+const snapshotsBefore = [
+  { ...before, completed: [], catalogSha256 },
+  { ...before, playerUuid: secondUuid, completed: [], catalogSha256 },
+];
+const snapshotsAfter = [
+  { ...after, completed: [stone, iron], catalogSha256 },
+  { ...after, playerUuid: secondUuid, completed: [tools, stone], catalogSha256 },
+];
+
+test("scores unique catalog IDs across the exact roster and retains per-player details", () => {
+  assert.deepEqual(scoreFreshRosterAdvancementReceipt(roster, [...snapshotsBefore].reverse(), snapshotsAfter), {
+    earned: [stone, tools],
+    players: [
+      { playerUuid: expected.playerUuid, earned: [stone] },
+      { playerUuid: secondUuid, earned: [stone, tools] },
+    ],
+    catalogSha256,
+  });
+});
+
+test("a fully observed score of zero differs from unscored evidence", () => {
+  assert.deepEqual(scoreFreshRosterAdvancementReceipt(roster, snapshotsBefore,
+    snapshotsAfter.map((snapshot) => ({ ...snapshot, completed: [] }))).earned, []);
+  for (const bad of [
+    [snapshotsAfter[0]],
+    [snapshotsAfter[0], snapshotsAfter[0]],
+    [...snapshotsAfter, snapshotsAfter[0]],
+    [snapshotsAfter[0], { ...snapshotsAfter[1], playerUuid: "12345678-0000-4000-8000-000000000003" }],
+  ]) {
+    assert.throws(() => scoreFreshRosterAdvancementReceipt(roster, snapshotsBefore, bad), /roster/);
+    assert.throws(() => scoreFreshRosterAdvancementReceipt(roster, bad, snapshotsAfter), /roster/);
+  }
+});
+
+test("rejects mismatched trial coordinates, catalog, incompleteness and carried-in credit", () => {
+  for (const changes of [
+    { trialId: "trial-12" }, { serverInstanceId: "server-2" },
+    { loadedWorldSha256: "b".repeat(64) }, { tick: 139 }, { complete: false },
+    { catalogSha256: "c".repeat(64) },
+  ]) {
+    assert.throws(() => scoreFreshRosterAdvancementReceipt(roster, snapshotsBefore,
+      [snapshotsAfter[0], { ...snapshotsAfter[1], ...changes }]), /snapshot|catalog/);
+  }
+  assert.throws(() => scoreFreshRosterAdvancementReceipt(roster,
+    [{ ...snapshotsBefore[0], completed: [stone] }, snapshotsBefore[1]], snapshotsAfter), /previously completed/);
+  for (const wrong of [{ playerUuids: [secondUuid, secondUuid] }, { catalog: [stone, stone] }]) {
+    assert.throws(() => scoreFreshRosterAdvancementReceipt({ ...roster, ...wrong },
+      snapshotsBefore, snapshotsAfter), /trusted/);
+  }
 });
