@@ -26,7 +26,9 @@ try {
   const scored = scoreFreshRosterAdvancementReceipt(
     manifest.expected, decode(manifest.before), decode(manifest.after),
   );
-  console.log(JSON.stringify({ status: "scored", ...scored, count: scored.earned.length }));
+  const { trialId, serverInstanceId, loadedWorldSha256, startTick, endTick } = manifest.expected;
+  const trial = { trialId, serverInstanceId, loadedWorldSha256, startTick, endTick };
+  console.log(JSON.stringify({ status: "scored", trial, ...scored, count: scored.earned.length }));
 } catch (error) {
   console.error(JSON.stringify({ status: "unscored", reason: error.message }));
   process.exitCode = 1;

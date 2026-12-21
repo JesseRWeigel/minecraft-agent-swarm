@@ -185,7 +185,10 @@ coordinates, start/end ticks, player UUID roster and scored catalog), and
 `before` and `after` arrays. Each row contains the per-player receipt coordinates,
 the SHA-256 of the sorted catalog encoded as a JSON array, and the vanilla save
 under `save`. The command returns one count of distinct new catalog IDs across
-players and the per-player lists. A complete archive may score zero; incomplete
+players and the per-player lists. The `trial` object echoes the validated trial
+ID, server instance ID, loaded-world digest and start/end ticks so a score can
+be matched to its run even when outcomes are identical. This is not proof of
+provenance. A complete archive may score zero; incomplete
 or mismatched evidence exits nonzero. Generate this archive from trusted collector
 records, not participant input. The CLI checks consistency only; it does not
 authenticate records or modify the benchmark report or any world.

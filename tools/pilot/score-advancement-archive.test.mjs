@@ -28,4 +28,30 @@ const oversized = spawnSync(process.execPath, [cmd], { input: Buffer.alloc(8 * 1
 assert.equal(oversized.status, 1);
 assert.match(JSON.parse(oversized.stderr).reason, /exceeds 8 MiB/);
 
-console.log("12 archived CLI subprocess checks passed");
+const coordinates = {
+  trialId: "other-trial", serverInstanceId: "other-server",
+  loadedWorldSha256: "b".repeat(64), startTick: 10, endTick: 20,
+};
+const bind = (rows, tick) => rows.map((entry) => ({
+  ...entry, trialId: coordinates.trialId, serverInstanceId: coordinates.serverInstanceId,
+  loadedWorldSha256: coordinates.loadedWorldSha256, tick,
+}));
+const other = {
+  ...fixture,
+  expected: { ...fixture.expected, ...coordinates },
+  before: bind(fixture.before, coordinates.startTick),
+  after: bind(fixture.after, coordinates.endTick),
+};
+const result = (entry) => {
+  const r = spawnSync(process.execPath, [cmd], { input: JSON.stringify(entry), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+};
+const firstResult = result(fixture), otherResult = result(other);
+assert.deepEqual(firstResult.earned, otherResult.earned);
+assert.deepEqual(firstResult.trial, {
+  trialId: "test", serverInstanceId: "server", loadedWorldSha256: "a".repeat(64), startTick: 0, endTick: 5,
+});
+assert.deepEqual(otherResult.trial, coordinates);
+
+console.log("14 archived CLI subprocess checks passed");
