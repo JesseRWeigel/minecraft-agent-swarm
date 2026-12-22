@@ -1,3 +1,6 @@
+import { constants, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -93,4 +96,75 @@ assert.deepEqual(JSON.parse(wrongTickRun.stderr), {
   reason: "Mismatched or incomplete after advancement snapshot",
 });
 
-console.log("16 archived CLI subprocess checks passed");
+console.log("16 archived scorer CLI subprocess checks passed");
+if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
+    typeof constants.O_NONBLOCK === "number") {
+  // Exercise the scorer with two separately staged Java save directories.
+  // This fixture models host custody only; it does not observe live server ticks.
+  const captureRoot = mkdtempSync(join(tmpdir(), "swarm-advancement-capture-"));
+  try {
+    const savePath = (phase, uuid) => join(captureRoot, phase, uuid + ".json");
+    const advancement = ids[0];
+    const record = { done: true, criteria: { get_stone: "2026-12-22 06:09:23 +0000" } };
+    for (const phase of ["before", "after"]) {
+      mkdirSync(join(captureRoot, phase));
+      for (const uuid of [a, b]) {
+        const save = { DataVersion: 4189 };
+        if (phase === "after" && uuid === b) save[advancement] = record;
+        writeFileSync(savePath(phase, uuid), JSON.stringify(save));
+      }
+    }
+    const collector = fileURLToPath(new URL("./collect-advancement-archive.mjs", import.meta.url));
+    const metadata = join(captureRoot, "expected.json");
+    const beforeDir = join(captureRoot, "before");
+    const afterDir = join(captureRoot, "after");
+    writeFileSync(metadata, JSON.stringify(expected));
+    const collect = (before = beforeDir, after = afterDir) =>
+      spawnSync(process.execPath, [collector, metadata, before, after], { encoding: "utf8" });
+    const collected = collect();
+    assert.equal(collected.status, 0, collected.stderr);
+    assert.equal(collected.stderr, "");
+    const scored = spawnSync(process.execPath, [cmd], { input: collected.stdout, encoding: "utf8" });
+    assert.equal(scored.status, 0, scored.stderr);
+    const score = JSON.parse(scored.stdout);
+    assert.equal(score.count, 1);
+    assert.deepEqual(score.earned, [advancement]);
+    assert.deepEqual(score.players, [{ playerUuid: a, earned: [] }, { playerUuid: b, earned: [advancement] }]);
+
+    // A missing save is not equivalent to an empty save for the same roster.
+    rmSync(savePath("after", a));
+    const invalid = (run, reason) => {
+      assert.equal(run.status, 1);
+      assert.equal(run.stdout, "");
+      assert.deepEqual(JSON.parse(run.stderr), { status: "uncollected", reason });
+    };
+    invalid(collect(), "Missing phase save");
+    symlinkSync(savePath("before", a), savePath("after", a));
+    invalid(collect(), "Unexpected phase directory entry");
+    rmSync(savePath("after", a));
+    writeFileSync(savePath("after", a), JSON.stringify({ DataVersion: 4189 }));
+    writeFileSync(join(afterDir, "unexpected.json"), "{}");
+    invalid(collect(), "Unexpected phase directory entry");
+    rmSync(join(afterDir, "unexpected.json"));
+    invalid(collect(beforeDir, beforeDir), "Expected distinct, non-symlink phase directories");
+    writeFileSync(savePath("after", a), "{");
+    invalid(collect(), "Invalid UTF-8 JSON archive input");
+    writeFileSync(savePath("after", a), Buffer.from([0xc0, 0x80]));
+    invalid(collect(), "Invalid UTF-8 JSON archive input");
+    writeFileSync(metadata, JSON.stringify({ ...expected, playerUuids: ["../expected", b] }));
+    invalid(collect(), "Invalid trusted roster or catalog");
+    writeFileSync(metadata, JSON.stringify(expected));
+    truncateSync(savePath("after", a), 8 * 1024 * 1024 + 1);
+    invalid(collect(), "Non-regular or oversized archive input");
+    const other = join(captureRoot, "alias");
+    renameSync(afterDir, other);
+    symlinkSync(other, afterDir);
+    invalid(collect(), "Expected distinct, non-symlink phase directories");
+  } finally {
+    rmSync(captureRoot, { recursive: true, force: true });
+  }
+
+  console.log("11 additional disk-backed collector/scorer subprocess checks passed");
+} else {
+  console.log("Disk-backed collector checks skipped: safe open flags unavailable");
+}
