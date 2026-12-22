@@ -16,16 +16,29 @@ jobs:
   handoff:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        harbor: ['0.15.0', '0.31.0']
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      # 0.15.0 plus the two dependency pins from Kaggle's public starter
+      # runner/Dockerfile. This is not the managed Kaggle runner itself.
       - name: Check included Docker runner and install pinned Harbor
+        env:
+          HARBOR_VERSION: ${{ matrix.harbor }}
         run: |
           docker version
           docker compose version
           python3 -m venv "$RUNNER_TEMP/harbor-venv"
-          "$RUNNER_TEMP/harbor-venv/bin/pip" install --disable-pip-version-check 'harbor==0.31.0'
+          if [ "$HARBOR_VERSION" = "0.15.0" ]; then
+            "$RUNNER_TEMP/harbor-venv/bin/pip" install --disable-pip-version-check 'harbor==0.15.0' 'litellm==1.89.4' 'cryptography==46.0.3'
+          else
+            "$RUNNER_TEMP/harbor-venv/bin/pip" install --disable-pip-version-check "harbor==$HARBOR_VERSION"
+          fi
+          "$RUNNER_TEMP/harbor-venv/bin/pip" check
       - name: Verify real sidecar handoff (no model or Minecraft server)
         run: |
           export PATH="$RUNNER_TEMP/harbor-venv/bin:$PATH"
