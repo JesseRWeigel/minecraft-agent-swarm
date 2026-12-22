@@ -1,0 +1,33 @@
+name: Harbor artifact handoff smoke
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/benchmark/harbor-handoff-smoke.py'
+      - 'tools/pilot/score-advancement-archive.mjs'
+      - 'tools/pilot/advancement-receipt.mjs'
+      - '.github/workflows/harbor-handoff.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check included Docker runner and install pinned Harbor
+        run: |
+          docker version
+          docker compose version
+          python3 -m venv "$RUNNER_TEMP/harbor-venv"
+          "$RUNNER_TEMP/harbor-venv/bin/pip" install --disable-pip-version-check 'harbor==0.31.0'
+      - name: Verify real sidecar handoff (no model or Minecraft server)
+        run: |
+          export PATH="$RUNNER_TEMP/harbor-venv/bin:$PATH"
+          export HARBOR_TELEMETRY=off
+          python3 tools/benchmark/harbor-handoff-smoke.py "$RUNNER_TEMP/harbor-proof"
