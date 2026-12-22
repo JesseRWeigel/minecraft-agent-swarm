@@ -174,7 +174,7 @@ def main():
     if harbor_version not in VERSIONS:
         raise SystemExit(f"Unsupported Harbor version: {harbor_version}")
     from harbor.models.trial.result import TrialResult
-    fields = set(TrialResult.model_fields)
+    fields = set(TrialResult.model_fields) | set(TrialResult.model_computed_fields)
     version_fields = {"verifier_environment_mode", "reward_valid"}
     assert version_fields & fields == (version_fields if harbor_version == "0.31.0" else set()), fields
     print(f"Installed Harbor {harbor_version}; version-specific result fields: {sorted(version_fields & fields)}", flush=True)
