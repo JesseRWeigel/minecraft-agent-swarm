@@ -173,6 +173,23 @@ decoding, or the observer's run/identity/completeness checks. The caller is
 responsible for pinning the advancement catalog and excluding unscored IDs.
 The archive report is unchanged. The adapter has only synthetic test evidence.
 
+To package synthetic or already captured saves from **private, host-owned,
+quiescent staging** on Linux, provide a trusted metadata file (the same
+`expected` object described below) and two distinct phase directories. Each
+directory must contain exactly one regular `<uuid>.json` Java advancement save
+per roster member and no other entries. For a new scratch output path:
+
+```sh
+node tools/pilot/collect-advancement-archive.mjs expected.json before/ after/ > archive.json &&
+  node tools/pilot/score-advancement-archive.mjs < archive.json
+```
+
+The packager rejects missing or extra saves, symlink entries, and input or
+output above 8 MiB. It records the supplied trial coordinates; it does not
+acquire saves, observe their ticks, authenticate their origin, or make a live
+directory stable. Use logs and independent capture for those guarantees.
+Never point the packager at a running world or an agent-writable directory.
+
 To score a separately collected fresh-roster archive without launching a server,
 run:
 
