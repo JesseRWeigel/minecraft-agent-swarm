@@ -54,4 +54,43 @@ assert.deepEqual(firstResult.trial, {
 });
 assert.deepEqual(otherResult.trial, coordinates);
 
-console.log("14 archived CLI subprocess checks passed");
+// A complete capture can contain game progress without earning any scored ID.
+const unscoredRecipe = "minecraft:recipes/tools/stone_pickaxe";
+const recipeProgress = row(a, "after", [unscoredRecipe]);
+const zeroArchive = {
+  ...fixture,
+  after: [
+    {
+      ...recipeProgress,
+      save: {
+        ...recipeProgress.save,
+        [ids[0]]: { done: false, criteria: { started: "stamp" } },
+      },
+    },
+    row(b, "after"),
+  ],
+};
+assert.deepEqual(result(zeroArchive), {
+  status: "scored",
+  trial: firstResult.trial,
+  earned: [],
+  players: [{ playerUuid: a, earned: [] }, { playerUuid: b, earned: [] }],
+  catalogSha256,
+  count: 0,
+});
+// Otherwise identical saves from the wrong terminal tick must not become zero.
+const wrongTick = {
+  ...zeroArchive,
+  after: [{ ...zeroArchive.after[0], tick: expected.endTick - 1 }, zeroArchive.after[1]],
+};
+const wrongTickRun = spawnSync(process.execPath, [cmd], {
+  input: JSON.stringify(wrongTick), encoding: "utf8",
+});
+assert.equal(wrongTickRun.status, 1);
+assert.equal(wrongTickRun.stdout, "");
+assert.deepEqual(JSON.parse(wrongTickRun.stderr), {
+  status: "unscored",
+  reason: "Mismatched or incomplete after advancement snapshot",
+});
+
+console.log("16 archived CLI subprocess checks passed");
