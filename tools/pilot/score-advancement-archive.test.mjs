@@ -97,6 +97,34 @@ assert.deepEqual(JSON.parse(wrongTickRun.stderr), {
 });
 
 console.log("16 archived scorer CLI subprocess checks passed");
+
+// A separately held digest binds the exact artifact, even if a replacement
+// archive is internally consistent and would otherwise receive a score.
+const pinnedInput = Buffer.from(JSON.stringify(fixture));
+const pin = createHash("sha256").update(pinnedInput).digest("hex");
+const pinned = (input, args = ["--archive-sha256", pin]) =>
+  spawnSync(process.execPath, [cmd, ...args], { input, encoding: "utf8" });
+const pinnedResult = pinned(pinnedInput);
+assert.equal(pinnedResult.status, 0, pinnedResult.stderr);
+assert.deepEqual(JSON.parse(pinnedResult.stdout), { ...firstResult, archiveSha256: pin });
+const zeroBytes = Buffer.from(JSON.stringify(zeroArchive));
+const zeroPin = createHash("sha256").update(zeroBytes).digest("hex");
+const pinnedZero = pinned(zeroBytes, ["--archive-sha256", zeroPin]);
+assert.equal(pinnedZero.status, 0, pinnedZero.stderr);
+assert.deepEqual(JSON.parse(pinnedZero.stdout), { ...result(zeroArchive), archiveSha256: zeroPin });
+const rejectPin = (run, reason) => {
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, "");
+  assert.match(JSON.parse(run.stderr).reason, reason);
+};
+rejectPin(pinned(JSON.stringify(other)), /does not match independently pinned digest/);
+rejectPin(pinned(JSON.stringify(zeroArchive)), /does not match independently pinned digest/);
+rejectPin(pinned(Buffer.concat([pinnedInput, Buffer.from("\n")])), /does not match independently pinned digest/);
+rejectPin(pinned(pinnedInput, ["--archive-sha256"]), /Expected no arguments/);
+rejectPin(pinned(pinnedInput, ["--archive-sha256", "a".repeat(63)]), /Expected no arguments/);
+rejectPin(pinned(pinnedInput, ["--archive-sha256", "a".repeat(64) + "\n"]), /Expected no arguments/);
+rejectPin(pinned(pinnedInput, ["--unexpected", pin]), /Expected no arguments/);
+console.log("10 pinned artifact scorer CLI subprocess checks passed (including unpinned zero comparison)");
 if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
     typeof constants.O_NONBLOCK === "number") {
   // Exercise the scorer with two separately staged Java save directories.
@@ -127,6 +155,10 @@ if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
     const scored = spawnSync(process.execPath, [cmd], { input: collected.stdout, encoding: "utf8" });
     assert.equal(scored.status, 0, scored.stderr);
     const score = JSON.parse(scored.stdout);
+    const capturePin = createHash("sha256").update(collected.stdout).digest("hex");
+    const pinnedCapture = pinned(collected.stdout, ["--archive-sha256", capturePin]);
+    assert.equal(pinnedCapture.status, 0, pinnedCapture.stderr);
+    assert.deepEqual(JSON.parse(pinnedCapture.stdout), { ...score, archiveSha256: capturePin });
     assert.equal(score.count, 1);
     assert.deepEqual(score.earned, [advancement]);
     assert.deepEqual(score.players, [{ playerUuid: a, earned: [] }, { playerUuid: b, earned: [advancement] }]);
@@ -164,7 +196,7 @@ if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
     rmSync(captureRoot, { recursive: true, force: true });
   }
 
-  console.log("11 additional disk-backed collector/scorer subprocess checks passed");
+  console.log("12 additional disk-backed collector/scorer subprocess checks passed");
 } else {
   console.log("Disk-backed collector checks skipped: safe open flags unavailable");
 }

@@ -209,3 +209,24 @@ provenance. A complete archive may score zero; incomplete
 or mismatched evidence exits nonzero. Generate this archive from trusted collector
 records, not participant input. The CLI checks consistency only; it does not
 authenticate records or modify the benchmark report or any world.
+
+
+An external verifier can additionally require the exact SHA-256 digest of the
+archive bytes, received through an independent host-controlled artifact
+manifest or channel (not from the archive or participant). For example:
+
+```sh
+node tools/pilot/score-advancement-archive.mjs --archive-sha256 "$TRUSTED_ARCHIVE_SHA256" < archive.json
+```
+
+The digest must be supplied as 64 lowercase hexadecimal characters. A mismatch
+exits nonzero with no score, even when the substituted archive is internally
+consistent or contains another trial with identical outcomes. Successful pinned
+scoring returns the verified `archiveSha256` alongside the existing score.
+The original unpinned invocation remains available for fixture/replay analysis.
+The pin must be computed and retained by the trusted collector or artifact
+custodian before the verifier receives the potentially substituted archive;
+hashing the supplied archive and accepting that hash as the pin proves nothing
+about its origin. This is artifact integrity binding, not proof of live capture,
+tick accuracy, collector independence, a signed attestation, or contest
+submission readiness.
