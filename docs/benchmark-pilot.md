@@ -210,6 +210,8 @@ run:
 node tools/pilot/score-advancement-archive.mjs < archive.json
 ```
 
+Both archive entry points reject duplicate JSON object members (including escaped aliases), rather than silently keeping the last value. A matching artifact digest does not make contradictory JSON evidence valid.
+
 Use UTF-8 JSON (up to 8 MiB) with `schemaVersion: 1`, `expected` (trusted trial
 coordinates, start/end ticks, player UUID roster and scored catalog), and
 `before` and `after` arrays. Each row contains the per-player receipt coordinates,

@@ -125,6 +125,25 @@ rejectPin(pinned(pinnedInput, ["--archive-sha256", "a".repeat(63)]), /Expected n
 rejectPin(pinned(pinnedInput, ["--archive-sha256", "a".repeat(64) + "\n"]), /Expected no arguments/);
 rejectPin(pinned(pinnedInput, ["--unexpected", pin]), /Expected no arguments/);
 console.log("10 pinned artifact scorer CLI subprocess checks passed (including unpinned zero comparison)");
+// A correct independent pin must not turn contradictory evidence into a score.
+const archiveText = JSON.stringify(fixture);
+for (const ambiguous of [
+  archiveText.replace('"done":true', '"done":false,"done":true'),
+  archiveText.replace('"done":true', '"d\\u006fne":false,"done":true'),
+  archiveText.replace('"trialId":"test"', '"trialId":"wrong","trialId" : "test"'),
+  archiveText.replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1'),
+]) {
+  const ambiguousPin = createHash("sha256").update(ambiguous).digest("hex");
+  rejectPin(pinned(ambiguous, ["--archive-sha256", ambiguousPin]), /Duplicate JSON object member/);
+  invoke(ambiguous, false);
+}
+// Repeated names in different objects and structural characters inside
+// escaped strings are legitimate and must not be mistaken for duplicates.
+const escapedValue = structuredClone(fixture);
+escapedValue.after[0].save[ids[0]].criteria.ok = 'value "}\\{ [ ] : "done"';
+invoke(escapedValue, true, 2);
+console.log("9 duplicate-member scorer checks passed");
+
 if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
     typeof constants.O_NONBLOCK === "number") {
   // Exercise the scorer with two separately staged Java save directories.
@@ -179,6 +198,15 @@ if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
     invalid(collect(), "Unexpected phase directory entry");
     rmSync(join(afterDir, "unexpected.json"));
     invalid(collect(beforeDir, beforeDir), "Expected distinct, non-symlink phase directories");
+    // The collector must reject ambiguous Java save bytes before normalizing
+    // them into a new archive; a subsequent scorer could not recover the loss.
+    writeFileSync(savePath("after", a),
+      '{"DataVersion":4189,"' + advancement + '":{"done":false,"done":true,"criteria":{"ok":"stamp"}}}');
+    invalid(collect(), "Duplicate JSON object member in advancement evidence");
+    writeFileSync(savePath("after", a), JSON.stringify({ DataVersion: 4189 }));
+    writeFileSync(metadata, JSON.stringify(expected).replace('"trialId":"test"', '"trialId":"wrong","trialId":"test"'));
+    invalid(collect(), "Duplicate JSON object member in advancement evidence");
+    writeFileSync(metadata, JSON.stringify(expected));
     writeFileSync(savePath("after", a), "{");
     invalid(collect(), "Invalid UTF-8 JSON archive input");
     writeFileSync(savePath("after", a), Buffer.from([0xc0, 0x80]));
@@ -196,7 +224,7 @@ if (process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" &&
     rmSync(captureRoot, { recursive: true, force: true });
   }
 
-  console.log("12 additional disk-backed collector/scorer subprocess checks passed");
+  console.log("14 additional disk-backed collector/scorer subprocess checks passed");
 } else {
   console.log("Disk-backed collector checks skipped: safe open flags unavailable");
 }
