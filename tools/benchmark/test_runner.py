@@ -101,6 +101,43 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(comparison["scored_pair_completion_delta"],
                              round(sum(scored_deltas) / len(scored_deltas), 6))
 
+    def test_paired_start_coverage_keeps_mismatched_and_missing_starts_visible(self):
+        report = run_benchmark(FIXTURE)
+        for comparison in report["summary"]["paired_comparisons"]:
+            self.assertEqual(comparison["recorded_actor_start_coverage"], {
+                "matching": 18, "different": 2, "unavailable": 0,
+            })
+            self.assertEqual(comparison["matching_start_scored_pairs"],
+                             comparison["pair_coverage"]["both_scored"])
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            observations_path = root / "observations.json"
+            observations = json.loads(observations_path.read_text())
+            for row in observations["runs"]:
+                if row["run_id"] == "acquire-coordination-11":
+                    # A head start, still individually valid and below the target.
+                    row["initial_state"]["actors"]["atlas"]["inventory"]["oak_log"] = 3
+                elif row["run_id"] == "acquire-coordination-22":
+                    row["initial_state"] = None
+            self.write_json(observations_path, observations)
+            self.rehash_observations(root)
+            report = run_benchmark(root / "experiment.json")
+            comparison = next(item for item in report["summary"]["paired_comparisons"]
+                              if item["candidate_condition"] == "coordination")
+            self.assertEqual(comparison["recorded_actor_start_coverage"], {
+                "matching": 16, "different": 3, "unavailable": 1,
+            })
+            self.assertEqual(comparison["matching_start_scored_pairs"],
+                             comparison["pair_coverage"]["both_scored"] - 1)
+            # The favorable but mismatched pair remains scored individually,
+            # not in the narrower matched-start diagnostic.
+            self.assertNotEqual(comparison["matching_start_scored_pair_completion_delta"],
+                                comparison["scored_pair_completion_delta"])
+            rows = {row["run_id"]: row for row in report["runs"]}
+            self.assertEqual(rows["acquire-coordination-11"]["status"], "completed")
+            self.assertEqual(rows["acquire-coordination-22"]["status"], "missing_telemetry")
+
     def test_paired_sensitivity_uses_observed_outcomes_and_bounds_unknowns(self):
         report = run_benchmark(FIXTURE)
         scored = {"completed", "failed", "timed_out"}

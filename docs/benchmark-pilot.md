@@ -84,6 +84,19 @@ Each of these breakdowns also reports `unscored_completion_sensitivity` on the p
 
 Condition differences use matched scenario_id plus seed pairs. They report wins, losses, ties, mean paired completion delta, and a deterministic paired bootstrap percentile interval. They do not calculate a difference from two independent-binomial standard errors. The delta and interval retain every planned pair, treating any noncompletion as zero. The `pair_coverage` breakdown counts pairs with both, only baseline, only candidate, or neither result scored. The separate `scored_pair_completion_delta` is a descriptive diagnostic for pairs with both results scored (null when none); it does not use the all-pair interval and may be biased when missing results differ across conditions. These intervals describe fixture variability; the mock report labels itself synthetic_mock and says it does not claim live Minecraft outcomes.
 
+A shared scenario and seed do not prove equal starting conditions. Each run
+reports a `recorded_actor_start_sha256` over the key-sorted recorded initial
+actor objects, or null when those objects are missing or structurally empty.
+`recorded_actor_start_coverage` counts matching, different and unavailable
+starts among every planned pair. The separate
+`matching_start_scored_pair_completion_delta` uses only pairs with both outcomes
+scored and matching recorded actor state; `matching_start_scored_pairs` gives
+its denominator (the delta is null when no pair qualifies). This exposes, for
+example, a candidate that was already closer to an inventory goal at reset.
+These additional diagnostics leave the planned comparison and all individual
+scores intact. Matching recorded state is not proof of a complete or equal
+world reset, identical memory or other unrecorded conditions, or a causal effect.
+
 The `unscored_pair_sensitivity` bounds answer a different question: how much
 could the all-pair delta move if each unscored outcome were allowed to be
 either a completion or a noncompletion? They hold scored outcomes fixed and
