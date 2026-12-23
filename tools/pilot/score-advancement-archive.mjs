@@ -4,7 +4,7 @@
 // catalog SHA256, and decoded Java 1.21.4 advancement JSON under `save`.
 // The archive must be independently collected; this CLI does not authenticate it.
 import { createHash } from "node:crypto";
-import { completedJavaAdvancements, scoreFreshRosterAdvancementReceipt } from "./advancement-receipt.mjs";
+import { completedJavaAdvancements, parseAdvancementJson, scoreFreshRosterAdvancementReceipt } from "./advancement-receipt.mjs";
 
 const MAX_BYTES = 8 * 1024 * 1024;
 try {
@@ -26,7 +26,7 @@ try {
   if (pinnedDigest !== undefined && pinnedDigest !== archiveSha256) {
     throw new Error("Archive SHA-256 does not match independently pinned digest");
   }
-  const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(archive));
+  const manifest = parseAdvancementJson(new TextDecoder("utf-8", { fatal: true }).decode(archive));
   if (manifest?.schemaVersion !== 1) throw new Error("Expected archive schemaVersion 1");
   const decode = (rows) => {
     if (!Array.isArray(rows) || rows.length > 128) throw new Error("Invalid archive roster");

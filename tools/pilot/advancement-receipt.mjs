@@ -54,6 +54,38 @@ export function scoreAdvancementReceipt(expected, before, after) {
   return { earned: [...final].filter((id) => !initial.has(id)).sort() };
 }
 
+// JSON.parse accepts duplicate object member names and keeps only the last
+// value. For evidence, contradictory fields must not silently earn credit.
+// First use the native parser for syntax and then inspect the original text
+// for duplicate decoded keys, scoped to each object. No recursive parsing.
+export function parseAdvancementJson(text) {
+  const result = JSON.parse(text);
+  const stack = [];
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (char === "{") stack.push(new Set());
+    else if (char === "[") stack.push(null);
+    else if (char === "}" || char === "]") stack.pop();
+    else if (char === '"') {
+      const start = index++;
+      // Native parsing already established balanced quotes and valid escapes.
+      while (text[index] !== '"') {
+        if (text[index] === "\\") index++;
+        index++;
+      }
+      let next = index + 1;
+      while (next < text.length && /[ \t\n\r]/.test(text[next])) next++;
+      if (text[next] === ":") {
+        const key = JSON.parse(text.slice(start, index + 1));
+        const keys = stack[stack.length - 1];
+        if (keys.has(key)) throw new Error("Duplicate JSON object member in advancement evidence");
+        keys.add(key);
+      }
+    }
+  }
+  return result;
+}
+
 const JAVA_1_21_4_DATA_VERSION = 4189;
 
 function isRecord(value) {

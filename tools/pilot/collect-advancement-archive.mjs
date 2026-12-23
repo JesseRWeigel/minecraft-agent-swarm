@@ -3,7 +3,7 @@
 import { constants, lstatSync, openSync, fstatSync, readSync, closeSync, opendirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { completedJavaAdvancements, scoreFreshRosterAdvancementReceipt } from "./advancement-receipt.mjs";
+import { completedJavaAdvancements, parseAdvancementJson, scoreFreshRosterAdvancementReceipt } from "./advancement-receipt.mjs";
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/;
@@ -24,8 +24,9 @@ function readRecord(path) {
     if (length !== stat.size) throw new Error("Archive input size changed");
     remaining -= length;
     try {
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
-    } catch {
+      return parseAdvancementJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+    } catch (error) {
+      if (error.message === "Duplicate JSON object member in advancement evidence") throw error;
       throw new Error("Invalid UTF-8 JSON archive input");
     }
   } finally {
