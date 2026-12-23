@@ -454,6 +454,35 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(case["after"]["status"], "completed")
         self.assertEqual(case["before"]["scenario_id"], case["after"]["scenario_id"])
         self.assertEqual(case["before"]["seed"], case["after"]["seed"])
+        self.assertIsNotNone(case["before"]["recorded_actor_start_sha256"])
+        self.assertEqual(case["before"]["recorded_actor_start_sha256"],
+                         case["after"]["recorded_actor_start_sha256"])
+
+    def test_case_study_requires_matching_recorded_actor_start(self):
+        for change, message in (
+            ("different", "case study recorded actor starts differ"),
+            ("unavailable", "case study recorded actor start is unavailable"),
+        ):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                self.copy_fixture(root)
+                path = root / "observations.json"
+                observations = json.loads(path.read_text())
+                target = next(row for row in observations["runs"]
+                              if row["run_id"] == "navigate-coordination-11")
+                actors = target["initial_state"]["actors"]
+                if change == "different":
+                    # Still outside the target region: the individual
+                    # completion is valid, but the case-study reset differs.
+                    actors["atlas"]["position"].update(x=8, z=8)
+                else:
+                    # Goal telemetry is intact but the recorded actor start
+                    # comparison is unavailable.
+                    actors["shadow"] = {}
+                self.write_json(path, observations)
+                self.rehash_observations(root)
+                with self.assertRaisesRegex(BenchmarkError, message):
+                    run_benchmark(root / "experiment.json")
 
     def test_case_study_requires_an_observed_baseline_failure(self):
         cases = (
