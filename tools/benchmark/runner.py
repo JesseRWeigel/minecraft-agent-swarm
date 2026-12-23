@@ -558,6 +558,12 @@ def _build_case_study(
         )
     if after["status"] != "completed":
         raise BenchmarkError("case study after run must be an observed completion")
+    before_start = before["recorded_actor_start_sha256"]
+    after_start = after["recorded_actor_start_sha256"]
+    if before_start is None or after_start is None:
+        raise BenchmarkError("case study recorded actor start is unavailable")
+    if before_start != after_start:
+        raise BenchmarkError("case study recorded actor starts differ")
     fields = (
         "run_id",
         "scenario_id",
@@ -565,6 +571,7 @@ def _build_case_study(
         "seed",
         "status",
         "reason_code",
+        "recorded_actor_start_sha256",
         "source_ref",
     )
     return {

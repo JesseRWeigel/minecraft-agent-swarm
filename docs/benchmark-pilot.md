@@ -125,7 +125,7 @@ case-study.json must identify:
 }
 ~~~
 
-The runner verifies that both run IDs exist, share a scenario and seed, use baseline before and a non-baseline condition after, and link a recorded failure or timeout to an independently verified completion. Missing telemetry, invalid initial states, and interruptions cannot serve as the baseline evidence for this claim, but remain visible in the trial results and summaries. The committed example is a simulator wiring demonstration only.
+The runner verifies that both run IDs exist, share a scenario and seed, use baseline before and a non-baseline condition after, and link a recorded failure or timeout to an independently verified completion. Missing telemetry, invalid initial states, and interruptions cannot serve as the baseline evidence for this claim, but remain visible in the trial results and summaries. The designated case-study pair must also have non-null, equal recorded actor start digests; the report includes those digests in both case records. A different or unavailable recorded start invalidates that case-study selection, even if both runs have individually adjudicated outcomes. Select a case with matching recorded starts rather than using an unequally reset pair as isolated failure-to-fix evidence. Other trial pairs retain the ordinary coverage diagnostics and planned outcomes described above. Matching recorded actors does not prove a complete world reset or a causal improvement. The committed example is a simulator wiring demonstration only.
 
 ## Requirements for a future live adapter
 
