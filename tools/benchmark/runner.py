@@ -416,6 +416,20 @@ def _percentile(sorted_values: list[float], fraction: float) -> float:
     return sorted_values[index]
 
 
+def _recorded_actor_start_digest(initial: Any) -> str | None:
+    """Compare the recorded actor objects, not undisclosed world state."""
+    actors = initial.get("actors") if isinstance(initial, dict) else None
+    if not isinstance(actors, dict) or not actors or any(
+        not actor.strip() or not isinstance(state, dict) or not state
+        for actor, state in actors.items()
+    ):
+        return None
+    # Key order is not evidence of a different reset. Preserve JSON value
+    # types and array order rather than using Python's bool/int equality.
+    canonical = json.dumps(actors, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def _paired_comparison(
     rows: list[dict[str, Any]],
     baseline: str,
@@ -424,6 +438,10 @@ def _paired_comparison(
 ) -> dict[str, Any]:
     statuses = {
         (row["scenario_id"], row["seed"], row["condition_id"]): row["status"]
+        for row in rows
+    }
+    actor_starts = {
+        (row["scenario_id"], row["seed"], row["condition_id"]): row["recorded_actor_start_sha256"]
         for row in rows
     }
     units = sorted(
@@ -437,7 +455,8 @@ def _paired_comparison(
         "candidate_only_scored": 0,
         "neither_scored": 0,
     }
-    deltas, scored_deltas = [], []
+    start_coverage = {"matching": 0, "different": 0, "unavailable": 0}
+    deltas, scored_deltas, matching_start_scored_deltas = [], [], []
     unknown_baseline = unknown_candidate = 0
     for scenario_id, seed in units:
         before = statuses[scenario_id, seed, baseline]
@@ -446,11 +465,20 @@ def _paired_comparison(
         deltas.append(delta)
         before_scored = before in _SCORED_STATUSES
         after_scored = after in _SCORED_STATUSES
+        before_start = actor_starts[scenario_id, seed, baseline]
+        after_start = actor_starts[scenario_id, seed, candidate]
+        start_status = (
+            "unavailable" if before_start is None or after_start is None
+            else "matching" if before_start == after_start else "different"
+        )
+        start_coverage[start_status] += 1
         unknown_baseline += not before_scored
         unknown_candidate += not after_scored
         if before_scored and after_scored:
             coverage["both_scored"] += 1
             scored_deltas.append(delta)
+            if start_status == "matching":
+                matching_start_scored_deltas.append(delta)
         elif before_scored:
             coverage["baseline_only_scored"] += 1
         elif after_scored:
@@ -471,6 +499,12 @@ def _paired_comparison(
         "pair_unit": "scenario_id+seed",
         "pair_count": len(deltas),
         "pair_coverage": coverage,
+        "recorded_actor_start_coverage": start_coverage,
+        "matching_start_scored_pairs": len(matching_start_scored_deltas),
+        "matching_start_scored_pair_completion_delta": (
+            round(sum(matching_start_scored_deltas) / len(matching_start_scored_deltas), 6)
+            if matching_start_scored_deltas else None
+        ),
         "scored_pair_completion_delta": (
             round(sum(scored_deltas) / len(scored_deltas), 6) if scored_deltas else None
         ),
@@ -620,6 +654,7 @@ def run_benchmark(manifest_path: Path) -> dict[str, Any]:
                 },
                 "metrics": metrics,
                 "steps": run["steps"],
+                "recorded_actor_start_sha256": _recorded_actor_start_digest(run.get("initial_state")),
                 **({"actor_budget": run["actor_budget"]} if "actor_budget" in run else {}),
                 "source_ref": {
                     "observation_sha256": observation_hash,
