@@ -436,6 +436,20 @@
           }
         });
 
+        // Bot lifecycle changes do not disconnect the viewer socket.
+        socket.on("botUnavailable", function (botName) {
+          if (botName !== currentBotName) return;
+          clearTimeout(retryTimer);
+          currentBotName = null;
+          lastBotPos = null;
+          lastBotYaw = 0;
+          hud.textContent = "";
+          statusPanel.style.display = "none";
+          statusPanel.textContent = "";
+          updateBotBar();
+          requestSwitch();
+        });
+
         socket.on("disconnect", function () {
           clearTimeout(retryTimer);
           pendingBotName = null;
