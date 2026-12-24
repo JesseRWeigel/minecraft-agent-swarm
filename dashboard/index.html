@@ -209,13 +209,17 @@ function connectBot(bot, idx) {
   var sock;
   try { sock = io(url, { reconnection: true, reconnectionDelay: 3000, timeout: 5000 }); } catch(e) { renderOffline(idx); return; }
   sockets[bot.name] = sock;
+  var receivedState = false;
 
   sock.on('state', function(s) {
+    receivedState = true;
     renderCard(idx, s);
   });
-  sock.on('connect', function() { renderOffline(idx, 'Waiting for telemetry'); });
-  sock.on('connect_error', function() { renderOffline(idx); });
-  sock.on('disconnect', function() { renderOffline(idx); });
+  // Socket.IO may deliver buffered state before it emits connect.
+  sock.on('connect', function() { if (!receivedState) renderOffline(idx, 'Waiting for telemetry'); });
+  function unavailable() { receivedState = false; renderOffline(idx); }
+  sock.on('connect_error', unavailable);
+  sock.on('disconnect', unavailable);
 }
 
 function renderCard(idx, s) {
