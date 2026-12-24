@@ -151,3 +151,89 @@ test("startup retry does not override a manual selection and previous overlay ti
   v.select("Flora");
   assert.equal(v.timers.size, 0);
 });
+
+async function dashboard(rosters) {
+  const { document, elements } = dom(), sockets = [], timers = [];
+  const frame = document.getElementById("viewerFrame");
+  frame.contentWindow = { postMessage() {} };
+  let rosterCalls = 0;
+  const context = vm.createContext({
+    document, location: { hostname: "localhost" },
+    fetch: async url => {
+      if (url !== "/api/roster") return { json: async () => ({}) };
+      const response = rosters[rosterCalls++];
+      if (response instanceof Error) throw response;
+      return { ok: response.ok, json: async () => response.body };
+    },
+    io: () => {
+      const handlers = new Map();
+      const sock = { on(event, handler) { handlers.set(event, handler); },
+        fire(event, value) { handlers.get(event)?.(value); } };
+      sockets.push(sock);
+      return sock;
+    },
+    setInterval() {}, clearInterval() {}, setTimeout(fn) { timers.push(fn); },
+  });
+  // Track appended IDs just as real document.getElementById does.
+  const original = document.createElement;
+  document.createElement = () => {
+    const el = original();
+    Object.defineProperty(el, "id", { set(id) { elements.set(id, el); } });
+    return el;
+  };
+  vm.runInContext(inlineScript("../dashboard/index.html"), context);
+  await new Promise(resolve => setImmediate(resolve));
+  return { elements, sockets, timers, context, get rosterCalls() { return rosterCalls; } };
+}
+
+test("dashboard retries a failed roster request and creates sockets only once after an available roster", async () => {
+  const d = await dashboard([new Error("starting"), { ok: false, body: [] },
+    { ok: true, body: [] }, { ok: true, body: [{ name: "Atlas", overlayPort: 3001 }] }]);
+  assert.equal(d.sockets.length, 0);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(d.timers.length, 1);
+    d.timers.shift()();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(d.rosterCalls, 4);
+  assert.equal(d.sockets.length, 1);
+  assert.equal(d.elements.get("viewerFrame").src, "http://localhost:3000/#Atlas");
+  assert.equal(d.timers.length, 0);
+});
+
+test("dashboard hides unknown and disconnected vitals, restoring them after fresh telemetry", async () => {
+  const d = await dashboard([{ ok: true, body: [{ name: "Atlas", overlayPort: 3001 }] }]);
+  const hp = d.elements.get("hp-0"), food = d.elements.get("food-0"), pos = d.elements.get("pos-0");
+  const action = d.elements.get("act-0"), thought = d.elements.get("thought-0"), socket = d.sockets[0];
+  assert.equal(hp.style.width, "0%");
+  assert.equal(food.style.width, "0%");
+  assert.equal(action.textContent, "Waiting for telemetry");
+  socket.fire("state", { health: 9, food: 12, action: "mining", thought: "stone", position: { x: 5, y: 64, z: 9 } });
+  assert.equal(hp.style.width, "45%");
+  assert.equal(food.style.width, "60%");
+  assert.equal(pos.textContent, "(5, 64, 9)");
+  socket.fire("disconnect");
+  assert.equal(action.textContent, "offline");
+  assert.equal(thought.textContent, "");
+  assert.equal(hp.style.width, "0%");
+  assert.equal(food.style.width, "0%");
+  assert.equal(pos.textContent, "(--)");
+  socket.fire("connect");
+  assert.equal(action.textContent, "Waiting for telemetry");
+  socket.fire("state", { health: 20, food: 1, action: "eating", position: { x: 2, y: 3, z: 4 } });
+  assert.equal(hp.style.width, "100%");
+  assert.equal(food.style.width, "5%");
+  assert.equal(action.textContent, "eating");
+  assert.equal(pos.textContent, "(2, 3, 4)");
+});
+
+test("a buffered fresh state before Socket.IO connect is not cleared by the connect callback", async () => {
+  const d = await dashboard([{ ok: true, body: [{ name: "Atlas", overlayPort: 3001 }] }]);
+  const socket = d.sockets[0], hp = d.elements.get("hp-0"), action = d.elements.get("act-0");
+  socket.fire("disconnect");
+  // Socket.IO onconnect calls emitBuffered before emitReserved("connect").
+  socket.fire("state", { health: 16, food: 10, action: "farming" });
+  socket.fire("connect");
+  assert.equal(hp.style.width, "80%");
+  assert.equal(action.textContent, "farming");
+});

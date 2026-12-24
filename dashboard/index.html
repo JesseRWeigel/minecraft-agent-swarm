@@ -82,7 +82,6 @@
 var COLORS = { Atlas:'#4fc3f7', Flora:'#81c784', Forge:'#ffb74d', Mason:'#ce93d8', Blade:'#ef5350' };
 var bots = [];
 var sockets = {};
-var states = {};
 var selectedIdx = 0;
 var cycling = false;
 var cycleTimer = null;
@@ -93,27 +92,36 @@ function esc(str) {
   return d.textContent;
 }
 
-async function init() {
-  try {
-    async function pollStash() {
-      try {
-        var r = await fetch('/api/stash');
-        var st = await r.json();
-        if (!st.chestCount) return; // no chest opened yet this session
-        ['building','metal','food','tools','other'].forEach(function(k) {
-          document.getElementById('stash-' + k).textContent = st.categories[k] || 0;
-        });
-        document.getElementById('stash-free').textContent = st.freeSlots + '/' + st.totalSlots + ' slots';
-        document.getElementById('stash-top').textContent =
-          st.topItems.map(function(t) { return t.count + 'x' + t.name; }).join(', ');
-      } catch (e) { /* dashboard may outlive bot process */ }
-    }
-    pollStash(); setInterval(pollStash, 5000);
+function init() {
+  async function pollStash() {
+    try {
+      var r = await fetch('/api/stash');
+      var st = await r.json();
+      if (!st.chestCount) return; // no chest opened yet this session
+      ['building','metal','food','tools','other'].forEach(function(k) {
+        document.getElementById('stash-' + k).textContent = st.categories[k] || 0;
+      });
+      document.getElementById('stash-free').textContent = st.freeSlots + '/' + st.totalSlots + ' slots';
+      document.getElementById('stash-top').textContent =
+        st.topItems.map(function(t) { return t.count + 'x' + t.name; }).join(', ');
+    } catch (e) { /* dashboard may outlive bot process */ }
+  }
+  pollStash(); setInterval(pollStash, 5000);
 
+  loadRoster();
+}
+
+async function loadRoster() {
+  var row = document.getElementById('cardRow');
+  try {
     var res = await fetch('/api/roster');
-    bots = await res.json();
+    if (res.ok === false) throw new Error('Roster unavailable');
+    var roster = await res.json();
+    if (!Array.isArray(roster) || !roster.length) throw new Error('No bots available');
+    bots = roster;
   } catch (e) {
-    document.getElementById('cardRow').textContent = 'Could not reach /api/roster';
+    row.textContent = 'Waiting for bot roster — retrying…';
+    setTimeout(loadRoster, 3000);
     return;
   }
   buildCards();
@@ -146,7 +154,8 @@ function buildCards() {
     var hpFill = document.createElement('div');
     hpFill.className = 'bar-fill';
     hpFill.id = 'hp-' + i;
-    hpFill.style.width = '100%';
+    hpFill.style.width = '0%';
+    hpFill.title = 'Health unavailable';
     hpFill.style.background = '#4caf50';
     hpWrap.appendChild(hpFill);
     c.appendChild(hpWrap);
@@ -156,7 +165,8 @@ function buildCards() {
     var foodFill = document.createElement('div');
     foodFill.className = 'bar-fill';
     foodFill.id = 'food-' + i;
-    foodFill.style.width = '100%';
+    foodFill.style.width = '0%';
+    foodFill.title = 'Food unavailable';
     foodFill.style.background = '#8d6e63';
     foodWrap.appendChild(foodFill);
     c.appendChild(foodWrap);
@@ -164,7 +174,7 @@ function buildCards() {
     var actEl = document.createElement('div');
     actEl.className = 'card-action';
     actEl.id = 'act-' + i;
-    actEl.textContent = '--';
+    actEl.textContent = 'Waiting for telemetry';
     c.appendChild(actEl);
 
     var thEl = document.createElement('div');
@@ -197,15 +207,19 @@ function buildCards() {
 function connectBot(bot, idx) {
   var url = 'http://' + location.hostname + ':' + bot.overlayPort;
   var sock;
-  try { sock = io(url, { reconnection: true, reconnectionDelay: 3000, timeout: 5000 }); } catch(e) { return; }
+  try { sock = io(url, { reconnection: true, reconnectionDelay: 3000, timeout: 5000 }); } catch(e) { renderOffline(idx); return; }
   sockets[bot.name] = sock;
+  var receivedState = false;
 
   sock.on('state', function(s) {
-    states[bot.name] = s;
+    receivedState = true;
     renderCard(idx, s);
   });
-  sock.on('connect_error', function() { renderOffline(idx); });
-  sock.on('disconnect', function() { renderOffline(idx); });
+  // Socket.IO may deliver buffered state before it emits connect.
+  sock.on('connect', function() { if (!receivedState) renderOffline(idx, 'Waiting for telemetry'); });
+  function unavailable() { receivedState = false; renderOffline(idx); }
+  sock.on('connect_error', unavailable);
+  sock.on('disconnect', unavailable);
 }
 
 function renderCard(idx, s) {
@@ -215,10 +229,12 @@ function renderCard(idx, s) {
   var foodBar = document.getElementById('food-' + idx);
   if (hpBar) {
     hpBar.style.width = hpPct + '%';
+    hpBar.title = 'Health: ' + s.health + '/20';
     hpBar.style.background = hpPct > 50 ? '#4caf50' : hpPct > 25 ? '#ff9800' : '#f44336';
   }
   if (foodBar) {
     foodBar.style.width = foodPct + '%';
+    foodBar.title = 'Food: ' + s.food + '/20';
   }
   var actEl = document.getElementById('act-' + idx);
   if (actEl) actEl.textContent = s.action || '--';
@@ -233,9 +249,15 @@ function renderCard(idx, s) {
   }
 }
 
-function renderOffline(idx) {
+function renderOffline(idx, label) {
+  var hpBar = document.getElementById('hp-' + idx);
+  var foodBar = document.getElementById('food-' + idx);
+  if (hpBar) { hpBar.style.width = '0%'; hpBar.title = 'Health unavailable'; }
+  if (foodBar) { foodBar.style.width = '0%'; foodBar.title = 'Food unavailable'; }
+  var posEl = document.getElementById('pos-' + idx);
+  if (posEl) posEl.textContent = '(--)';
   var actEl = document.getElementById('act-' + idx);
-  if (actEl) actEl.textContent = 'offline';
+  if (actEl) actEl.textContent = label || 'offline';
   var thEl = document.getElementById('thought-' + idx);
   if (thEl) thEl.textContent = '';
 }
@@ -285,6 +307,7 @@ function selectBot(idx) {
 }
 
 function toggleCycle() {
+  if (!bots.length) return;
   cycling = !cycling;
   var btn = document.getElementById('cycleBtn');
   if (cycling) {
