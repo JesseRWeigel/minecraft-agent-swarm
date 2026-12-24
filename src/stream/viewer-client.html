@@ -284,6 +284,11 @@
           }
 
           firstPositionUpdate = true;
+          lastBotPos = null;
+          lastBotYaw = 0;
+          hud.textContent = "";
+          statusPanel.style.display = "none";
+          statusPanel.textContent = "";
         });
 
         // ----------------------------------------------------------------
@@ -296,7 +301,7 @@
         // HUD status panel — live thought/action/goal from the server bulletin
         var statusPanel = document.getElementById("status-panel");
         socket.on("botStatus", function (st) {
-          if (!st || st.name !== currentBotName) return;
+          if (!st || pendingBotName || st.name !== currentBotName) return;
           var esc = function (t) {
             var d = document.createElement("div");
             d.textContent = t || "";
@@ -372,49 +377,80 @@
         // ----------------------------------------------------------------
         // switchBot(name) — tell the server to switch this client's WorldView
         // ----------------------------------------------------------------
-        var switchInProgress = false;
-
-        // pendingBotName tracks what we're trying to connect to (set before confirmation)
-        // currentBotName tracks what we're actually connected to (set on switchDone)
+        // Keep the latest requested bot even while a switch is in flight.
+        var desiredBotName = null;
         var pendingBotName = null;
+        var retryTimer = null;
+        var overlayTimer = null;
+
+        function showSwitch(text) {
+          clearTimeout(overlayTimer);
+          switchOverlay.textContent = text;
+          switchOverlay.classList.add("show");
+        }
+
+        function hideSwitchAfter(delay) {
+          clearTimeout(overlayTimer);
+          overlayTimer = setTimeout(function () {
+            switchOverlay.classList.remove("show");
+          }, delay);
+        }
+
+        function requestSwitch() {
+          if (!socket.connected || pendingBotName || !desiredBotName || currentBotName === desiredBotName) return;
+          pendingBotName = desiredBotName;
+          hud.textContent = "";
+          statusPanel.style.display = "none";
+          showSwitch("Switching to " + pendingBotName + "...");
+          socket.emit("switchBot", pendingBotName);
+        }
 
         window.switchBot = function (botName) {
-          if (!socket) return;
-          if (switchInProgress) return;
-          // Allow retries: check against confirmed currentBotName, not pending
-          if (currentBotName === botName) return;
-
-          switchInProgress = true;
-          pendingBotName = botName;
-          switchOverlay.textContent = "Switching to " + botName + "...";
-          switchOverlay.classList.add("show");
-
-          // Reset local state before switch
-          lastBotPos = null;
-          lastBotYaw = 0;
-
-          socket.emit("switchBot", botName);
+          if (!socket || !botName) return;
+          clearTimeout(retryTimer);
+          desiredBotName = botName;
+          requestSwitch();
         };
 
         socket.on("switchDone", function (botName) {
-          switchInProgress = false;
+          if (botName !== pendingBotName) return;
           currentBotName = botName;
           pendingBotName = null;
           updateBotBar();
-          setTimeout(function () {
-            switchOverlay.classList.remove("show");
-          }, 300);
+          if (desiredBotName !== currentBotName) requestSwitch();
+          else hideSwitchAfter(300);
         });
 
         socket.on("switchError", function (msg) {
-          switchInProgress = false;
-          // Don't set currentBotName — we failed, so it stays as previous value
-          // This allows retries to go through
+          var failed = pendingBotName;
+          if (!failed) return;
           pendingBotName = null;
-          switchOverlay.textContent = msg;
-          setTimeout(function () {
-            switchOverlay.classList.remove("show");
-          }, 2000);
+          if (desiredBotName !== failed && desiredBotName !== currentBotName) {
+            requestSwitch();
+            return;
+          }
+          showSwitch(msg);
+          hideSwitchAfter(2000);
+          if (!currentBotName && desiredBotName === failed) {
+            retryTimer = setTimeout(requestSwitch, 3000);
+          }
+        });
+
+        socket.on("disconnect", function () {
+          clearTimeout(retryTimer);
+          pendingBotName = null;
+          currentBotName = null;
+          lastBotPos = null;
+          lastBotYaw = 0;
+          hud.textContent = "";
+          statusPanel.style.display = "none";
+          statusPanel.textContent = "";
+          updateBotBar();
+          showSwitch("Viewer disconnected — reconnecting...");
+        });
+
+        socket.on("connect", function () {
+          requestSwitch();
         });
 
         // ----------------------------------------------------------------
@@ -500,6 +536,7 @@
             capturedControls.target.lerp(_tmpVec, 0.02);
           }
 
+          if (pendingBotName) return; // Do not label a transitioning scene with its old bot name.
           hud.textContent =
             displayName +
             " @ " +
@@ -521,37 +558,22 @@
           var targetBot = location.hash.replace("#", "") || null;
 
           function tryConnect() {
+            if (desiredBotName) return;
             if (targetBot) {
               window.switchBot(targetBot);
               return;
             }
-
-            // Fetch available bots and connect to the first one
             fetch("/api/viewer-bots")
-              .then(function (r) {
-                return r.json();
-              })
+              .then(function (r) { return r.json(); })
               .then(function (bots) {
-                if (bots.length > 0) {
-                  targetBot = bots[0];
-                  window.switchBot(bots[0]);
-                } else {
-                  // No bots registered yet — retry in 3 seconds
-                  setTimeout(tryConnect, 3000);
-                }
+                if (desiredBotName) return;
+                if (bots.length > 0) window.switchBot(bots[0]);
+                else setTimeout(tryConnect, 3000);
               })
               .catch(function () {
-                // Server not ready — retry
                 setTimeout(tryConnect, 3000);
               });
           }
-
-          // Retry on switchError (bot not yet registered)
-          socket.on("switchError", function () {
-            if (!currentBotName || currentBotName === targetBot) {
-              setTimeout(tryConnect, 3000);
-            }
-          });
 
           tryConnect();
         })();

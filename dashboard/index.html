@@ -271,7 +271,7 @@ function selectBot(idx) {
 
     // Also listen for the iframe to fully load, then send postMessage as backup
     frame.onload = function() {
-      frame.contentWindow.postMessage({ type: 'switchBot', botName: botName }, '*');
+      frame.contentWindow.postMessage({ type: 'switchBot', botName: bots[selectedIdx].name }, '*');
     };
   } else {
     // Subsequent switches: just send a postMessage — no page reload
