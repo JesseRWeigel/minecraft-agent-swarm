@@ -51,7 +51,7 @@ interface BotEntry {
 const registeredBots = new Map<string, BotEntry>();
 
 /** Per-client state: socket.id -> { cleanup, botName } */
-const clientState = new Map<string, { cleanup: () => void; botName: string }>();
+const clientState = new Map<string, { cleanup: () => void; botName: string; notifyUnavailable: () => void }>();
 
 /** Names of all registered bots, in registration order. */
 export function getRegisteredBotNames(): string[] {
@@ -286,6 +286,7 @@ function switchClientToBot(socket: any, botName: string, WorldView: any, viewDis
       socket.leave(`bot:${botName}`);
     },
     botName,
+    notifyUnavailable: () => socket.emit("botUnavailable", botName),
   });
 
   socket.emit("switchDone", botName);
@@ -315,6 +316,7 @@ export function registerBot(botName: string, bot: Bot): void {
       if (state.botName === botName) {
         state.cleanup();
         clientState.delete(socketId);
+        state.notifyUnavailable();
       }
     }
     registeredBots.delete(botName);
@@ -340,10 +342,13 @@ export function registerBot(botName: string, bot: Bot): void {
   };
 
   (bot as any).viewer.close = () => {
+    // A delayed close from a replaced instance must not evict its replacement.
+    if (registeredBots.get(botName)?.bot !== bot) return;
     for (const [socketId, state] of clientState.entries()) {
       if (state.botName === botName) {
         state.cleanup();
         clientState.delete(socketId);
+        state.notifyUnavailable();
       }
     }
     registeredBots.delete(botName);

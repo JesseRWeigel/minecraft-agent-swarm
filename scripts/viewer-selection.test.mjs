@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { stripTypeScriptTypes } from "node:module";
+import { EventEmitter } from "node:events";
 
 function element() {
   const classes = new Set();
@@ -255,4 +257,102 @@ test("first position snaps the viewer camera at every valid Minecraft elevation"
     v.fire("position", { pos: { x: 1025, y: y + 1, z: 2048 }, yaw: 0, addMesh: false });
     assert.equal(calls.length, 3);
   }
+});
+
+test("selected viewer recovers after bot replacement, a late old close and a fresh spawn", () => {
+  const v = viewer();
+  const queued = [];
+  const activeIntervals = new Set();
+  const context = vm.createContext({
+    EventEmitter, console: { log() {}, warn() {} },
+    path: { dirname() { return ""; } }, fileURLToPath() { return ""; },
+    createRequire() { return () => ({}); },
+    setInterval(fn) { activeIntervals.add(fn); return fn; },
+    clearInterval(fn) { activeIntervals.delete(fn); },
+  });
+  const raw = readFileSync(new URL("../src/stream/unified-viewer.ts", import.meta.url), "utf8");
+  // Exercise actual server functions with a fake relay and bot/WorldView; no live game.
+  const code = stripTypeScriptTypes(raw.replace(/^import .*;$/gm, "")
+    .replace(/\bexport /g, "").replaceAll("import.meta.url", '""'));
+  vm.runInContext(code + '\nio = { to() { return { emit() {} }; } };', context);
+  class WorldView extends EventEmitter {
+    init() {} updatePosition() {} listenToBot() {} removeListenersFromBot() {}
+  }
+  const relay = {
+    id: "viewer", join() {}, leave() {},
+    emit(event, ...values) { queued.push(() => v.fire(event, ...values)); },
+  };
+  const processRequest = (name) => {
+    context.relay = relay;
+    context.requestedName = name;
+    context.WorldView = WorldView;
+    vm.runInContext("switchClientToBot(relay, requestedName, WorldView, 6)", context);
+  };
+  const start = (y) => {
+    const bot = new EventEmitter();
+    bot.entity = { position: { x: 10, y, z: 10 }, yaw: 0 };
+    bot.world = {};
+    bot.version = "1.21.4";
+    context.bot = bot;
+    vm.runInContext('registerBot("Atlas", bot)', context);
+    return bot;
+  };
+  // The browser receives queued server messages only after each handler returns.
+  let processed = 0;
+  function flush() {
+    for (let step = 0; step < 40; step++) {
+      if (processed < v.events.length) {
+        processRequest(v.events[processed++][1]);
+      } else if (queued.length) queued.shift()();
+      else return;
+    }
+    assert.fail("relay did not settle");
+  }
+  const first = start(64);
+  flush();
+  assert.equal(v.context.currentBotName, "Atlas");
+  assert.equal(v.context.lastBotPos.y, 64);
+  assert.equal(first.listenerCount("move"), 1);
+  // Fake second version initialization uses the normal viewer surface.
+  Object.assign(v.context.window.__pvViewer, {
+    world: { setVersion() {} }, entities: { clear() {} }, primitives: { clear() {} },
+  });
+  const replacement = start(-32);
+  flush();
+  assert.equal(v.context.currentBotName, "Atlas");
+  assert.equal(v.context.lastBotPos.y, -32);
+  assert.equal(first.listenerCount("move"), 0);
+  assert.equal(replacement.listenerCount("move"), 1);
+  assert.equal(activeIntervals.size, 1);
+  first.viewer.close();
+  flush();
+  assert.equal(replacement.listenerCount("move"), 1);
+  assert.equal(v.context.lastBotPos.y, -32);
+  replacement.viewer.close();
+  flush();
+  assert.equal(v.context.currentBotName, null);
+  assert.equal(v.context.lastBotPos, null);
+  assert.equal(activeIntervals.size, 0);
+  assert.equal(v.elements.get("status-panel").style.display, "none");
+  const fresh = start(12);
+  // Existing error retry handles the briefly unregistered target.
+  const retry = [...v.timers.values()].find(timer => timer.ms === 3000);
+  assert.ok(retry);
+  retry.fn();
+  flush();
+  assert.equal(v.context.currentBotName, "Atlas");
+  assert.equal(v.context.lastBotPos.y, 12);
+  assert.equal(fresh.listenerCount("move"), 1);
+  assert.equal(activeIntervals.size, 1);
+});
+test("an old subscription invalidation does not override a pending manual choice", () => {
+  const v = viewer();
+  v.fire("switchDone", "Atlas");
+  v.select("Blade");
+  v.fire("botUnavailable", "Atlas");
+  assert.equal(v.context.currentBotName, null);
+  assert.deepEqual(v.events, [["switchBot", "Atlas"], ["switchBot", "Blade"]]);
+  v.fire("switchDone", "Blade");
+  v.fire("botUnavailable", "Atlas");
+  assert.equal(v.context.currentBotName, "Blade");
 });
