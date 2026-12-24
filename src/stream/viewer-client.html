@@ -339,7 +339,7 @@
           lastBotPos = pos;
           lastBotYaw = yaw || 0;
 
-          if (pos.y > 0 && firstPositionUpdate && capturedControls) {
+          if (firstPositionUpdate && capturedControls && capturedCamera) {
             capturedControls.target.set(pos.x, pos.y, pos.z);
             capturedCamera.position.set(pos.x, pos.y + 20, pos.z + 20);
             capturedControls.update();
