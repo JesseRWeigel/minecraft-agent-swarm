@@ -226,3 +226,14 @@ test("dashboard hides unknown and disconnected vitals, restoring them after fres
   assert.equal(action.textContent, "eating");
   assert.equal(pos.textContent, "(2, 3, 4)");
 });
+
+test("a buffered fresh state before Socket.IO connect is not cleared by the connect callback", async () => {
+  const d = await dashboard([{ ok: true, body: [{ name: "Atlas", overlayPort: 3001 }] }]);
+  const socket = d.sockets[0], hp = d.elements.get("hp-0"), action = d.elements.get("act-0");
+  socket.fire("disconnect");
+  // Socket.IO onconnect calls emitBuffered before emitReserved("connect").
+  socket.fire("state", { health: 16, food: 10, action: "farming" });
+  socket.fire("connect");
+  assert.equal(hp.style.width, "80%");
+  assert.equal(action.textContent, "farming");
+});
