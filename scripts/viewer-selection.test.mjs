@@ -237,3 +237,22 @@ test("a buffered fresh state before Socket.IO connect is not cleared by the conn
   assert.equal(hp.style.width, "80%");
   assert.equal(action.textContent, "farming");
 });
+
+test("first position snaps the viewer camera at every valid Minecraft elevation", () => {
+  for (const y of [-54, 0, 64]) {
+    const v = viewer();
+    const calls = [];
+    v.context.capturedControls = {
+      target: { set(...args) { calls.push(["target", ...args]); } },
+      update() { calls.push(["update"]); },
+    };
+    v.context.capturedCamera = {
+      position: { set(...args) { calls.push(["camera", ...args]); } },
+    };
+    v.fire("version", "1.21.4");
+    v.fire("position", { pos: { x: 1024, y, z: 2048 }, yaw: 0, addMesh: false });
+    assert.deepEqual(calls, [["target", 1024, y, 2048], ["camera", 1024, y + 20, 2068], ["update"]]);
+    v.fire("position", { pos: { x: 1025, y: y + 1, z: 2048 }, yaw: 0, addMesh: false });
+    assert.equal(calls.length, 3);
+  }
+});
