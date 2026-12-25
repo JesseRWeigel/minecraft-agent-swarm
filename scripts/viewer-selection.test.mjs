@@ -356,3 +356,38 @@ test("an old subscription invalidation does not override a pending manual choice
   v.fire("botUnavailable", "Atlas");
   assert.equal(v.context.currentBotName, "Blade");
 });
+
+test("stale bot primitive callbacks cannot alter replacement overlays", () => {
+  const broadcasts = [];
+  const context = vm.createContext({
+    EventEmitter, console: { log() {}, warn() {} },
+    path: { dirname() { return ""; } }, fileURLToPath() { return ""; },
+    createRequire() { return () => ({}); }, broadcasts,
+  });
+  const raw = readFileSync(new URL("../src/stream/unified-viewer.ts", import.meta.url), "utf8");
+  const code = stripTypeScriptTypes(raw.replace(/^import .*;$/gm, "")
+    .replace(/\bexport /g, "").replaceAll("import.meta.url", '""'));
+  vm.runInContext(code + '\nio = { to(room) { return { emit(event, data) { broadcasts.push([room, event, data.id]); } }; } };', context);
+  function register() {
+    const bot = new EventEmitter();
+    context.bot = bot;
+    vm.runInContext('registerBot("Atlas", bot)', context);
+    return bot;
+  }
+  const first = register();
+  first.viewer.drawLine("route", []);
+  assert.equal(broadcasts.length, 1);
+  const replacement = register();
+  replacement.viewer.drawLine("route", []);
+  replacement.viewer.drawBoxGrid("region", {}, {});
+  assert.equal(broadcasts.length, 3);
+  first.viewer.erase("route");
+  first.viewer.drawLine("stale-route", []);
+  first.viewer.drawBoxGrid("stale-region", {}, {});
+  assert.equal(broadcasts.length, 3, "replaced instance must not broadcast into the current room");
+  replacement.viewer.erase("route");
+  assert.equal(broadcasts.length, 4);
+  replacement.viewer.close();
+  replacement.viewer.drawLine("closed", []);
+  assert.equal(broadcasts.length, 4);
+});
