@@ -1026,6 +1026,10 @@ class RunnerTests(unittest.TestCase):
     def test_cli_rejects_malformed_handoff_identities_instead_of_scoring_them(self):
         for field, value in (
             ("observer_id", None),
+            ("observer_id", " "),
+            ("donor", " atlas "),
+            ("recipient", "atlas "),
+            ("item", " oak_log"),
             ("donor", []),
             ("recipient", ""),
             ("item", 7),
