@@ -163,8 +163,10 @@ def _database(path: Path) -> sqlite3.Connection:
         CREATE TABLE event_ids(id TEXT PRIMARY KEY);
         CREATE TABLE payload_refs(hash TEXT PRIMARY KEY, ref_count INTEGER NOT NULL);
         CREATE TABLE evidence_refs(ref TEXT PRIMARY KEY, ref_count INTEGER NOT NULL);
-        CREATE TABLE actions(id TEXT PRIMARY KEY, starts INTEGER NOT NULL DEFAULT 0, finishes INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE requests(id TEXT PRIMARY KEY, starts INTEGER NOT NULL DEFAULT 0, finishes INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE actions(id TEXT PRIMARY KEY, starts INTEGER NOT NULL DEFAULT 0, finishes INTEGER NOT NULL DEFAULT 0,
+            starts_episode TEXT, finishes_episode TEXT, starts_offset INTEGER, finishes_offset INTEGER);
+        CREATE TABLE requests(id TEXT PRIMARY KEY, starts INTEGER NOT NULL DEFAULT 0, finishes INTEGER NOT NULL DEFAULT 0,
+            starts_episode TEXT, finishes_episode TEXT, starts_offset INTEGER, finishes_offset INTEGER);
         CREATE TABLE episodes(id TEXT PRIMARY KEY);
         CREATE TABLE payload_files(
             expected_hash TEXT PRIMARY KEY, source_path TEXT NOT NULL, source_relpath TEXT NOT NULL,
@@ -187,10 +189,19 @@ def _finding(db: sqlite3.Connection, kind: str, **detail) -> None:
     )
 
 
-def _increment(db: sqlite3.Connection, table: str, identity: str, field: str) -> None:
+def _increment(
+    db: sqlite3.Connection, table: str, identity: str, field: str, episode: str, offset: int
+) -> None:
     if table not in ("actions", "requests") or field not in ("starts", "finishes"):
         raise AssertionError("invalid counter")
-    db.execute(f"INSERT INTO {table}(id,{field}) VALUES (?,1) ON CONFLICT(id) DO UPDATE SET {field}={field}+1", (identity,))
+    # Keep episode and physical append order for singleton pairs. Duplicate
+    # starts or finishes are adjudicated separately, never matched arbitrarily.
+    db.execute(
+        f"INSERT INTO {table}(id,{field},{field}_episode,{field}_offset) VALUES (?,1,?,?) "
+        f"ON CONFLICT(id) DO UPDATE SET {field}={field}+1, "
+        f"{field}_episode=excluded.{field}_episode, {field}_offset=excluded.{field}_offset",
+        (identity, episode, offset),
+    )
 
 
 def _event_schema_errors(event: dict) -> list[str]:
@@ -346,15 +357,15 @@ def _audit_events(db: sqlite3.Connection, event_file: Path, run_id: str) -> tupl
             action_id = event.get("actionId")
             if isinstance(action_id, str) and action_id:
                 if event.get("kind") == "action_started":
-                    _increment(db, "actions", action_id, "starts")
+                    _increment(db, "actions", action_id, "starts", event["episodeId"], offset - len(line))
                 elif event.get("kind") == "action_finished":
-                    _increment(db, "actions", action_id, "finishes")
+                    _increment(db, "actions", action_id, "finishes", event["episodeId"], offset - len(line))
             request_id = event.get("requestId")
             if isinstance(request_id, str) and request_id:
                 if event.get("kind") == "model_request":
-                    _increment(db, "requests", request_id, "starts")
+                    _increment(db, "requests", request_id, "starts", event["episodeId"], offset - len(line))
                 elif event.get("kind") == "model_response":
-                    _increment(db, "requests", request_id, "finishes")
+                    _increment(db, "requests", request_id, "finishes", event["episodeId"], offset - len(line))
         after = os.fstat(handle.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ino) != (
         after.st_size,
@@ -411,6 +422,23 @@ def _walk_payloads(db: sqlite3.Connection, payload_root: Path) -> None:
                     )
 
 
+def _audit_pair_linkage(
+    db: sqlite3.Connection, table: str, identity_field: str, episode_kind: str, order_kind: str
+) -> None:
+    # Physical offsets reflect append order even if clocks restart or timestamps
+    # collide. Interleaved actions and requests need not be adjacent.
+    rows = db.execute(
+        f"SELECT id, starts_episode, finishes_episode, starts_offset, finishes_offset FROM {table} "
+        "WHERE starts=1 AND finishes=1 ORDER BY id"
+    )
+    for identity, start_episode, finish_episode, start_offset, finish_offset in rows:
+        details = {identity_field: identity, "start_offset": start_offset, "finish_offset": finish_offset}
+        if start_episode != finish_episode:
+            _finding(db, episode_kind, **details, start_episode_id=start_episode, finish_episode_id=finish_episode)
+        if finish_offset < start_offset:
+            _finding(db, order_kind, **details)
+
+
 def _audit_relationships(db: sqlite3.Connection) -> None:
     for identity, starts, finishes in db.execute("SELECT id,starts,finishes FROM actions ORDER BY id"):
         if starts == 0:
@@ -430,6 +458,8 @@ def _audit_relationships(db: sqlite3.Connection) -> None:
             _finding(db, "duplicate_model_request", request_id=identity, count=starts)
         if finishes > 1:
             _finding(db, "duplicate_model_response", request_id=identity, count=finishes)
+    _audit_pair_linkage(db, "actions", "action_id", "action_episode_mismatch", "action_terminal_precedes_start")
+    _audit_pair_linkage(db, "requests", "request_id", "model_request_episode_mismatch", "model_response_precedes_request")
 
 
 def _read_payload_evidence(db: sqlite3.Connection, path: Path, expected_hash: str) -> None:

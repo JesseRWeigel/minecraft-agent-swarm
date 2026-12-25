@@ -60,7 +60,9 @@ These fields have deliberately separate meanings:
   version. Balanced action or model-request pairs are not an episode-end signal.
 
 The audit reports duplicate event IDs, duplicate or unmatched action starts and
-terminals, duplicate or unmatched model requests and responses, incomplete or
+terminals, duplicate or unmatched model requests and responses, balanced pairs
+that cross bot episodes or whose finish appears before their start in the
+append-only stream, incomplete or
 malformed event tails, episode IDs that do not match the event's run and bot,
 missing or corrupt payloads, unavailable or invalid references, malformed
 `evidenceRefs` shapes, evidence references outside the run, unexpected paths,

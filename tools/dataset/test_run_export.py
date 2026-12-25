@@ -153,6 +153,42 @@ class RunExportTests(unittest.TestCase):
         self.assertFalse(result["run_closed"])
         self.assertTrue(result["censored"])
 
+    def test_cli_audits_balanced_but_invalid_pairs_and_preserves_valid_interleaving(self):
+        self.add_event("action_started", event_id="a-start", action_id="cross-action")
+        self.add_event("action_finished", event_id="a-end", action_id="cross-action")
+        self.events[-1].update(botId="Nova", episodeId=f"{RUN_ID}:Nova")
+        self.add_event("model_request", event_id="r-start", request_id="cross-request")
+        self.add_event("model_response", event_id="r-end", request_id="cross-request")
+        self.events[-1].update(botId="Nova", episodeId=f"{RUN_ID}:Nova")
+        self.add_event("action_finished", event_id="reversed-a-end", action_id="reversed-action")
+        self.add_event("action_started", event_id="reversed-a-start", action_id="reversed-action")
+        self.add_event("model_response", event_id="reversed-r-end", request_id="reversed-request")
+        self.add_event("model_request", event_id="reversed-r-start", request_id="reversed-request")
+        self.add_event("action_started", event_id="valid-a-start", action_id="valid-action")
+        self.add_event("model_request", event_id="valid-r-start", request_id="valid-request")
+        self.add_event("action_finished", event_id="valid-a-end", action_id="valid-action")
+        self.add_event("model_response", event_id="valid-r-end", request_id="valid-request")
+        original = self.write_events()
+        output = self.base / "cli-export"
+        command = [sys.executable, str(Path(run_export.__file__).resolve()), "export",
+                   "--event-file", str(self.event_file), "--payload-root", str(self.payload_root),
+                   "--output-root", str(output), "--run-id", RUN_ID, "--scope", "closed_run",
+                   "--closure-kind", "offline_snapshot", "--closure-reference", "synthetic",
+                   "--asserted-by", "fixture", "--max-shard-bytes", "900"]
+        result = json.loads(subprocess.check_output(command))
+        self.assertEqual(result["audit"]["by_kind"], {
+            "action_episode_mismatch": 1, "model_request_episode_mismatch": 1,
+            "action_terminal_precedes_start": 1, "model_response_precedes_request": 1,
+        })
+        self.assertTrue(result["copy_complete"])
+        self.assertFalse(result["episode_complete"])
+        self.assertEqual(result["totals"]["events"], 12)
+        self.assertEqual(self.event_file.read_bytes(), original)
+        entries = list(ManifestReader(output / "manifest.json").iter_files())
+        copied_event = next(entry for entry in entries if entry["source_kind"] == "event_jsonl")
+        self.assertEqual((output / copied_event["archive_relpath"]).read_bytes(), original)
+        self.assertEqual(verify_manifest(output / "manifest.json")["files"], len(entries))
+
     def test_unused_blobs_are_audited_but_not_copied(self):
         self.add_event("observation", event_id="event-one")
         _, unused_path = self.payload({"unused": True})
