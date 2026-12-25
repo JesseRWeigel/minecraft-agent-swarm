@@ -101,6 +101,55 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(comparison["scored_pair_completion_delta"],
                              round(sum(scored_deltas) / len(scored_deltas), 6))
 
+    def test_cli_matched_resource_comparison_excludes_unmatched_and_missing_values(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            observations = root / "observations.json"
+            document = json.loads(observations.read_text())
+            by_id = {row["run_id"]: row for row in document["runs"]}
+            # Both conditions complete these two matching reset tasks. Only
+            # one has both resource measurements; unknown is never zero.
+            for run_id, cost in (
+                ("acquire-baseline-22", 0.1),
+                ("acquire-coordination-22", 0.3),
+                ("iron-pickaxe-baseline-11", 0.2),
+                ("iron-pickaxe-coordination-11", None),
+                ("navigate-baseline-44", 100.0),  # candidate fails
+                ("navigate-coordination-44", 1.0),
+                ("acquire-baseline-11", 1000.0),  # candidate starts closer
+                ("acquire-coordination-11", 0.0),
+            ):
+                by_id[run_id]["metrics"]["inference"]["estimated_cost_usd"] = cost
+            by_id["acquire-coordination-11"]["initial_state"]["actors"]["atlas"]["inventory"]["oak_log"] = 3
+            self.write_json(observations, document)
+            self.rehash_observations(root)
+            output = root / "report.json"
+            result = subprocess.run([
+                sys.executable, "-m", "tools.benchmark.runner", "run",
+                "--manifest", str(root / "experiment.json"), "--output", str(output),
+            ], cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(output.read_text())
+            comparison = next(item for item in report["summary"]["paired_comparisons"]
+                              if item["candidate_condition"] == "coordination")
+            pair = comparison["matching_start_resource_comparison"]
+            completed = pair["both_completed"]
+            self.assertGreaterEqual(completed["eligible_pairs"], 2)
+            cost = completed["metrics"]["inference"]["estimated_cost_usd"]
+            self.assertEqual(cost, {
+                "both_known": 1, "baseline_only_known": 1,
+                "candidate_only_known": 0,
+                "neither_known": completed["eligible_pairs"] - 2,
+                "baseline_mean": 0.1, "candidate_mean": 0.3, "mean_delta": 0.2,
+            })
+            scored_cost = pair["both_scored"]["metrics"]["inference"]["estimated_cost_usd"]
+            self.assertEqual(scored_cost["both_known"], 2)
+            self.assertAlmostEqual(scored_cost["mean_delta"], -49.4)
+            energy = completed["metrics"]["runtime_resources"]["energy_joules"]
+            self.assertIsNone(energy["mean_delta"])
+            self.assertEqual(energy["neither_known"], completed["eligible_pairs"])
+
     def test_paired_start_coverage_keeps_mismatched_and_missing_starts_visible(self):
         report = run_benchmark(FIXTURE)
         for comparison in report["summary"]["paired_comparisons"]:
@@ -190,6 +239,10 @@ class RunnerTests(unittest.TestCase):
                 "neither_scored": 4,
             })
             self.assertIsNone(comparison["scored_pair_completion_delta"])
+            resources = comparison["matching_start_resource_comparison"]
+            for group in resources.values():
+                self.assertEqual(group["eligible_pairs"], 0)
+                self.assertIsNone(group["metrics"]["inference"]["input_tokens"]["mean_delta"])
             # With no scored candidate outcomes, both zero and full candidate
             # completion must be considered even for the named case-study seed.
             baseline_completed = sum(
