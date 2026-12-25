@@ -32,6 +32,13 @@ def _name(mapping: dict[str, Any], field: str, label: str = "goal") -> str:
     return value
 
 
+def _event_id(mapping: dict[str, Any], field: str, label: str) -> str:
+    value = _name(mapping, field, label)
+    if not value.strip() or value != value.strip():
+        raise PredicateError(f"{label}.{field} must not contain surrounding whitespace")
+    return value
+
+
 def _count(goal: dict[str, Any]) -> int:
     value = goal.get("count")
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -213,7 +220,7 @@ def _reset_event_ids(initial: dict[str, Any], field: str) -> set[str]:
         event_label = f"{label}[{index}]"
         if not isinstance(event, dict):
             raise PredicateError(f"{event_label} must be an object")
-        event_id = _name(event, "event_id", event_label)
+        event_id = _event_id(event, "event_id", event_label)
         if event_id in ids:
             raise PredicateError(f"{label} contains a duplicate event_id: {event_id}")
         ids.add(event_id)
@@ -260,7 +267,7 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
         label = f"observed_crafts[{index}]"
         if not isinstance(event, dict):
             raise PredicateError(f"{label} must be an object")
-        event_id = _name(event, "event_id", label)
+        event_id = _event_id(event, "event_id", label)
         if event_id in seen:
             raise PredicateError(f"duplicate observed craft event_id: {event_id}")
         seen.add(event_id)
@@ -300,10 +307,9 @@ def _observed_transfer_count(
     for index, value in enumerate(transfers):
         if not isinstance(value, dict):
             raise PredicateError(f"observed_transfers[{index}] must be an object")
-        event_id = value.get("event_id")
+        label = f"observed_transfers[{index}]"
+        event_id = _event_id(value, "event_id", label)
         count = value.get("count")
-        if not isinstance(event_id, str) or not event_id:
-            raise PredicateError(f"observed_transfers[{index}].event_id is required")
         if event_id in event_ids:
             raise PredicateError(f"duplicate observed transfer event_id: {event_id}")
         event_ids.add(event_id)
@@ -311,7 +317,6 @@ def _observed_transfer_count(
             raise PredicateError(f"observed_transfers[{index}].count must be positive")
         # A well-formed nonmatching transfer is a negative observation.
         # An event with no usable identity is malformed, not a negative.
-        label = f"observed_transfers[{index}]"
         key = tuple(
             _name(value, field, label)
             for field in ("observer_id", "donor", "recipient", "item")
@@ -424,7 +429,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         if not isinstance(value, dict):
             raise PredicateError(f"observed_injections[{index}] must be an object")
         label = f"observed_injections[{index}]"
-        event_id = _name(value, "event_id", label)
+        event_id = _event_id(value, "event_id", label)
         if event_id in injection_ids:
             raise PredicateError(f"duplicate observed injection event_id: {event_id}")
         injection_ids.add(event_id)
@@ -452,13 +457,14 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
         if not isinstance(value, dict):
             raise PredicateError(f"observed_recovery_attempts[{index}] must be an object")
         label = f"observed_recovery_attempts[{index}]"
-        event_id = _name(value, "event_id", label)
+        event_id = _event_id(value, "event_id", label)
         if event_id in attempt_ids:
             raise PredicateError(f"duplicate observed recovery event_id: {event_id}")
         attempt_ids.add(event_id)
         started_at = _nonnegative_number(value, "started_at_ms", label)
         finished_at = _nonnegative_number(value, "finished_at_ms", label)
-        for field in ("actor", "injection_event_id", "outcome"):
+        _event_id(value, "injection_event_id", label)
+        for field in ("actor", "outcome"):
             _name(value, field, label)
         if finished_at < started_at:
             raise PredicateError(f"{label} finishes before it starts")

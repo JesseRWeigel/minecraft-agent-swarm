@@ -1096,6 +1096,44 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(f"{field} must be an array", result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_cli_rejects_ambiguous_observer_event_ids(self):
+        cases = (
+            ("iron-pickaxe-baseline-11", "observed_crafts"),
+            ("handoff-baseline-44", "observed_transfers"),
+            ("recover-baseline-11", "observed_injections"),
+            ("recover-coordination-11", "observed_recovery_attempts"),
+        )
+        for run_id, field in cases:
+            for invalid_id in (" ", " padded-id", "padded-id ", "stale_padded", "reset_padded"):
+                with self.subTest(run_id=run_id, field=field, invalid_id=invalid_id), tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    self.copy_fixture(root)
+                    path = root / "observations.json"
+                    observations = json.loads(path.read_text())
+                    row = next(run for run in observations["runs"] if run["run_id"] == run_id)
+                    events = row["final_state"][field]
+                    diagnostic = f"{field}[0].event_id"
+                    if invalid_id == "stale_padded":
+                        row["initial_state"][field] = copy.deepcopy(events)
+                        events[0]["event_id"] += " "
+                    elif invalid_id == "reset_padded":
+                        row["initial_state"][field] = copy.deepcopy(events)
+                        row["initial_state"][field][0]["event_id"] += " "
+                        diagnostic = f"initial_state.{field}[0].event_id"
+                    else:
+                        events[0]["event_id"] = invalid_id
+                    self.write_json(path, observations)
+                    self.rehash_observations(root)
+                    output = root / "report.json"
+                    result = subprocess.run(
+                        [sys.executable, "-m", "tools.benchmark.runner", "run",
+                         "--manifest", str(root / "experiment.json"), "--output", str(output)],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertFalse(output.exists())
+
     def test_cli_counts_only_post_reset_craft_and_handoff_events(self):
         cases = (
             ("iron-pickaxe-baseline-11", "observed_crafts", "craft_evidence_missing"),
