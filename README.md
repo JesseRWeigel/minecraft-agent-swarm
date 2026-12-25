@@ -100,7 +100,7 @@ Use `npm run dev` for development with watch and trusted-skill reload, not as th
 - [Operator guide](docs/swarm-operations.md): model providers, cost, optional combat, test-world setup, port map, streaming and generated-skill review.
 - [Paper 26.3 bridge](docs/paper-26.3-test.md): experimental 26.1 client translation, not native 26.3 support.
 - [Research index](docs/research/README.md): separate, controlled tests with protected world copies and server-checked results. Scripted collection and failure controls are evidence about the test harness, not proof of model learning or robotics transfer.
-- [Benchmark release checklist](docs/research/benchmark-release-checklist.md) and [study protocol](docs/pilot-study-protocol.md).
+- [Benchmark release checklist](docs/research/benchmark-release-checklist.md) and [study protocol](docs/pilot-study-protocol.md). [Recompute and verify an offline benchmark report](docs/benchmark-pilot.md#run-the-fixture).
 
 ## Credits
 
