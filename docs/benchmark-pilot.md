@@ -19,6 +19,24 @@ python3 -m tools.benchmark.runner run \
 
 The run command refuses to overwrite an existing output. Both commands read JSON only. The runner has no live adapter and contains no server, RCON, provider, world-reset, or shell execution path.
 
+To independently check a shared report against its frozen bundle and the exact
+pinned evaluator, use:
+
+~~~bash
+python3 -m tools.benchmark.verify_report \
+  --manifest tools/benchmark/fixtures/mock-pilot/experiment.json \
+  --report /tmp/mock-benchmark-report.json
+~~~
+
+The verifier recomputes the entire report rather than trusting its included
+summary, results, or provenance. It compares the **exact canonical report
+bytes** produced by the run command and prints their SHA-256 on success.
+Tampered, truncated, reformatted or mismatched reports and invalid input pins
+exit nonzero; the supplied report is never rewritten. Keep the original report
+bytes and pinned evaluator revision when sharing an experiment. This checks
+reproducibility against the supplied observations, not whether those
+observations originated from real Minecraft or whether a model's claims are true.
+
 ## Frozen experiment bundle
 
 experiment.json uses schema version 1 and pins every input by a relative path and SHA-256:
