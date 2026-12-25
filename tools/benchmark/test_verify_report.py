@@ -101,6 +101,79 @@ class VerifyReportCliTests(unittest.TestCase):
         self.assertIn("differs from canonical recomputation", result.stderr)
         self.assertEqual(self.report.read_bytes(), self.original)
 
+    def assert_invalid_bundle_encoding(self, transform, diagnostic):
+        original_manifest = (FIXTURE / "experiment.json").read_bytes()
+        model = self.bundle / "model.json"
+        original_model = (FIXTURE / "model.json").read_bytes()
+        missing = self.report.with_name("invalid-report.json")
+        for label, target in (
+            ("experiment", self.manifest),
+            ("model_manifest", model),
+        ):
+            with self.subTest(label=label):
+                self.manifest.write_bytes(original_manifest)
+                model.write_bytes(original_model)
+                target.write_bytes(transform(target.read_bytes()))
+                if target == model:
+                    manifest = json.loads(original_manifest)
+                    manifest["model_manifest"]["sha256"] = hashlib.sha256(
+                        model.read_bytes()
+                    ).hexdigest()
+                    self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+                for module, arguments in (
+                    ("runner", ("validate", "--manifest", str(self.manifest))),
+                    ("runner", (
+                        "run", "--manifest", str(self.manifest), "--output", str(missing),
+                    )),
+                    ("verify_report", (
+                        "--manifest", str(self.manifest), "--report", str(self.report),
+                    )),
+                ):
+                    result = self.run_module(module, *arguments)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(f"{label} {diagnostic}", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(missing.exists())
+                    self.assertEqual(self.report.read_bytes(), self.original)
+
+    def test_non_utf8_json_fails_at_both_cli_entry_points(self):
+        for encoding in ("utf-16", "utf-16-le", "utf-32", "utf-32-be"):
+            with self.subTest(encoding=encoding):
+                self.assert_invalid_bundle_encoding(
+                    lambda raw: raw.decode("utf-8").encode(encoding),
+                    "is not valid UTF-8 JSON",
+                )
+
+    def test_parser_integer_limit_fails_at_both_cli_entry_points(self):
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not limit or limit > 100_000:
+            self.skipTest("runtime does not impose a practical JSON integer limit")
+        self.assert_invalid_bundle_encoding(
+            lambda raw: b'{"extra":' + b"9" * (limit + 1) + b"," + raw.lstrip()[1:],
+            "contains an integer exceeding parser limits",
+        )
+
+    def test_utf8_bom_and_ordinary_large_integer_remain_supported(self):
+        model = self.bundle / "model.json"
+        payload = b'{"extra":' + b"9" * 100 + b"," + model.read_bytes().lstrip()[1:]
+        model.write_bytes(b"\xef\xbb\xbf" + payload)
+        manifest = json.loads(self.manifest.read_text())
+        manifest["model_manifest"]["sha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+        self.manifest.write_bytes(
+            b"\xef\xbb\xbf" + json.dumps(manifest).encode("utf-8")
+        )
+        output = self.report.with_name("valid-bom.json")
+        result = self.run_module(
+            "runner", "run", "--manifest", str(self.manifest), "--output", str(output),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(output.read_bytes())["provenance"]["model"]["extra"],
+                         int("9" * 100))
+        result = self.verify(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(hashlib.sha256(output.read_bytes()).hexdigest(), result.stdout)
+
     def test_tampered_input_bundle_cannot_validate_even_original_report(self):
         observation = self.bundle / "observations.json"
         observation.write_bytes(observation.read_bytes() + b"\n")
