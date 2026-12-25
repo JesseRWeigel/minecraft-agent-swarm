@@ -99,6 +99,12 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
             raise ManifestError(f"{label} contains non-finite JSON number: {value}")
         return parsed
 
+    def bounded_int(value: str) -> int:
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ManifestError(f"{label} contains an integer exceeding parser limits") from exc
+
     def unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in items:
@@ -109,7 +115,8 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
 
     try:
         value = json.loads(
-            raw,
+            raw.decode("utf-8-sig"),
+            parse_int=bounded_int,
             parse_constant=reject_constant,
             parse_float=finite_float,
             object_pairs_hook=unique_object,
