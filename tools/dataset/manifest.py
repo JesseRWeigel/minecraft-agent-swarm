@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
+import datetime as dt
 import hashlib
 import json
 import math
@@ -21,6 +23,15 @@ MAX_V2_ROOT_BYTES = 1024 * 1024
 MAX_SHARD_BYTES = 16 * 1024 * 1024
 MAX_RECORD_LINE_BYTES = 64 * 1024
 MAX_AUDIT_LINE_BYTES = 4 * 1024 * 1024
+MAX_EVENT_LINE_BYTES = 2 * 1024 * 1024
+EVENT_KINDS = {
+    "model_request",
+    "model_response",
+    "action_started",
+    "action_finished",
+    "observation",
+    "episode_finished",
+}
 HASH_RE = re.compile(r"[a-f0-9]{64}")
 V2_TOTAL_FIELDS = {
     "files",
@@ -385,6 +396,144 @@ def _verify_file(path: Path, entry: dict) -> None:
         raise ManifestError(f"complete-line cutoff is not newline terminated: {entry['archive_relpath']}")
 
 
+def _event_schema_errors(event: dict) -> list[str]:
+    errors = []
+    if type(event.get("schemaVersion")) is not int or event.get("schemaVersion") != 1:
+        errors.append("schemaVersion")
+    for field in ("eventId", "runId", "episodeId", "botId", "occurredAt", "kind"):
+        if not isinstance(event.get(field), str) or not event[field]:
+            errors.append(field)
+    if type(event.get("sequence")) is not int or event.get("sequence", 0) < 1:
+        errors.append("sequence")
+    monotonic = event.get("monotonicMs")
+    try:
+        valid_monotonic = (
+            type(monotonic) in (int, float) and monotonic >= 0 and math.isfinite(monotonic)
+        )
+    except OverflowError:
+        # A JSON integer can be larger than a finite duration can represent.
+        valid_monotonic = False
+    if not valid_monotonic:
+        errors.append("monotonicMs")
+    for field in ("actionId", "requestId"):
+        value = event.get(field)
+        if value is not None and (not isinstance(value, str) or not value):
+            errors.append(field)
+    kind = event.get("kind")
+    if not isinstance(kind, str) or kind not in EVENT_KINDS:
+        errors.append("kind")
+    if kind in ("action_started", "action_finished") and not isinstance(event.get("actionId"), str):
+        errors.append("actionId_required")
+    if kind in ("model_request", "model_response") and not isinstance(event.get("requestId"), str):
+        errors.append("requestId_required")
+    occurred = event.get("occurredAt")
+    if isinstance(occurred, str):
+        try:
+            timestamp = dt.datetime.fromisoformat(occurred.replace("Z", "+00:00"))
+            if timestamp.tzinfo is None:
+                errors.append("occurredAt_timezone")
+        except ValueError:
+            errors.append("occurredAt_format")
+    return errors
+
+
+def scan_events(event_file: Path, run_id: str, finding, accepted) -> tuple[int, int, tuple[int, int, int, str]]:
+    """Read the complete physical stream using the export acceptance rules."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    digest = hashlib.sha256()
+    event_count = 0
+    complete_line_cutoff = 0
+    offset = 0
+    with os.fdopen(os.open(event_file, flags), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ManifestError("event source is not a regular file")
+        while True:
+            line = handle.readline(MAX_EVENT_LINE_BYTES + 1)
+            if not line:
+                break
+            digest.update(line)
+            offset += len(line)
+            if len(line) > MAX_EVENT_LINE_BYTES:
+                finding("oversized_event_line", offset=offset)
+                while not line.endswith(b"\n"):
+                    line = handle.readline(1024 * 1024)
+                    if not line:
+                        break
+                    digest.update(line)
+                    offset += len(line)
+                if line.endswith(b"\n"):
+                    complete_line_cutoff = offset
+                continue
+            if not line.endswith(b"\n"):
+                finding("incomplete_event_tail", offset=offset - len(line), bytes=len(line))
+                break
+            complete_line_cutoff = offset
+            try:
+                event = strict_decode(line)
+            except ValueError as error:
+                finding("malformed_event", offset=offset - len(line), error=str(error))
+                continue
+            if not isinstance(event, dict):
+                finding("invalid_event_schema", offset=offset - len(line))
+                continue
+            schema_errors = _event_schema_errors(event)
+            if schema_errors:
+                finding(
+                    "invalid_event_schema",
+                    offset=offset - len(line),
+                    fields=sorted(set(schema_errors)),
+                )
+                continue
+            if event.get("runId") != run_id:
+                finding("event_outside_run", event_id=event.get("eventId"), observed_run_id=event.get("runId"))
+                continue
+            expected_episode_id = f"{run_id}:{event['botId']}"
+            if event["episodeId"] != expected_episode_id:
+                finding(
+                    "invalid_episode_linkage",
+                    event_id=event["eventId"],
+                    expected_episode_id=expected_episode_id,
+                )
+                continue
+            event_count += 1
+            accepted(event, offset - len(line))
+        after = os.fstat(handle.fileno())
+    if (before.st_size, before.st_mtime_ns, before.st_ino) != (
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ino,
+    ):
+        raise ManifestError("event source changed while auditing")
+    return event_count, complete_line_cutoff, (after.st_size, after.st_mtime_ns, after.st_ino, digest.hexdigest())
+
+
+def _event_counts(path: Path, entry: dict, run_id: str) -> dict[str, int]:
+    # Keep distinct identifiers on disk, not in memory. Count accepted physical
+    # rows (including duplicate event IDs) exactly as the exporter does.
+    with tempfile.TemporaryDirectory(prefix="manifest-events-") as temporary:
+        with closing(sqlite3.connect(Path(temporary) / "counts.sqlite")) as db:
+            db.execute("CREATE TABLE episodes(id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE payloads(id TEXT PRIMARY KEY)")
+
+            def accepted(event, _offset):
+                db.execute("INSERT OR IGNORE INTO episodes VALUES (?)", (event["episodeId"],))
+                ref = event.get("payloadRef")
+                if isinstance(ref, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", ref):
+                    db.execute("INSERT OR IGNORE INTO payloads VALUES (?)", (ref,))
+
+            count, cutoff, state = scan_events(path, run_id, lambda *_args, **_detail: None, accepted)
+            if state[0] != entry["captured_bytes"] or state[3] != entry["sha256"]:
+                raise ManifestError("event stream hash or size mismatch")
+            if cutoff != entry["complete_line_cutoff"]:
+                raise ManifestError("event stream cutoff does not match captured complete lines")
+            return {
+                "events": count,
+                "episodes": db.execute("SELECT count(*) FROM episodes").fetchone()[0],
+                "referenced_payloads": db.execute("SELECT count(*) FROM payloads").fetchone()[0],
+            }
+
+
 def _audit_counts(path: Path, entry: dict) -> dict[str, int]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     digest = hashlib.sha256()
@@ -434,10 +583,13 @@ def verify_manifest(manifest_path: Path | str) -> dict:
     captured = 0
     source_kinds: Counter[str] = Counter()
     observed_audit_counts = None
+    observed_event_counts = None
     for entry in reader.iter_files():
         target = safe_archive_file(reader.root, entry["archive_relpath"])
         _verify_file(target, entry)
         source_kinds[entry["source_kind"]] += 1
+        if reader.schema_version == 2 and entry["source_kind"] == "event_jsonl":
+            observed_event_counts = _event_counts(target, entry, reader.document["run_id"])
         if reader.schema_version == 2 and entry["source_kind"] == "export_audit":
             observed_audit_counts = _audit_counts(target, entry)
         files += 1
@@ -456,6 +608,8 @@ def verify_manifest(manifest_path: Path | str) -> dict:
         missing_payloads = observed_audit_counts.get("missing_payload", 0)
         if totals["referenced_payloads"] != totals["copied_payloads"] + missing_payloads:
             raise ManifestError("payload reference totals do not reconcile with audit records")
+        if observed_event_counts != {key: totals[key] for key in ("events", "episodes", "referenced_payloads")}:
+            raise ManifestError("event stream totals do not reconcile with the root summary")
     _, final_manifest_hash = _read_document(reader.path)
     if final_manifest_hash != reader.manifest_sha256:
         raise ManifestError("manifest changed while verifying")

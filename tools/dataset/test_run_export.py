@@ -99,6 +99,90 @@ class RunExportTests(unittest.TestCase):
         self.assertEqual(summary["files"], 4)  # event stream, two payloads, audit JSONL
         self.assertEqual(len(list(ManifestReader(self.base / "export" / "manifest.json").iter_files())), 4)
 
+    def test_cli_recounts_events_episodes_payload_references_and_cutoff(self):
+        self.add_event("observation", event_id="one", payload={"shared": True})
+        self.add_event("observation", event_id="one", payload={"shared": True})
+        self.add_event("observation", event_id="two", payload={"other": True})
+        self.events[-1].update(botId="Nova", episodeId=f"{RUN_ID}:Nova")
+        self.add_event("observation", event_id="outside", run_id="different")
+        self.add_event("observation", event_id="bad-link")
+        self.events[-1]["episodeId"] = "bad"
+        original = self.write_events()
+        self.event_file.write_bytes(original + b"invalid json\n" +
+                                    b"x" * (run_export.MAX_EVENT_LINE_BYTES + 1) + b"\n" +
+                                    b'{"partial":')
+        result = self.export()
+        self.assertEqual([result["totals"][key] for key in
+                          ("events", "episodes", "referenced_payloads")], [3, 2, 2])
+        path = self.base / "export" / "manifest.json"
+        raw = path.read_bytes()
+        command = [sys.executable, str(Path(run_export.__file__).resolve()), "verify",
+                   "--manifest", str(path)]
+        self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+        for field, value in (("events", 400000), ("episodes", 3)):
+            with self.subTest(field=field):
+                doc = json.loads(raw)
+                doc["totals"][field] = value
+                path.write_text(json.dumps(doc))
+                failed = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(failed.returncode, 2, failed.stdout)
+                self.assertIn("event stream totals", failed.stderr)
+        # A shortened newline-terminated cutoff remains invalid even with
+        # a matching shard hash.
+        doc = json.loads(raw)
+        path.write_bytes(raw)
+        for shard in doc["shards"]:
+            shard_path = path.parent / shard["archive_relpath"]
+            entries = [json.loads(line) for line in shard_path.read_text().splitlines()]
+            for entry in entries:
+                if entry["source_kind"] == "event_jsonl":
+                    entry["complete_line_cutoff"] = original.index(b"\n") + 1
+                    encoded = b"".join(json.dumps(e, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                                       for e in entries)
+                    shard_path.write_bytes(encoded)
+                    shard.update(sha256=hashlib.sha256(encoded).hexdigest(), bytes=len(encoded))
+                    path.write_text(json.dumps(doc))
+                    failed = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(failed.returncode, 2, failed.stdout)
+                    self.assertIn("event stream cutoff", failed.stderr)
+                    return
+        self.fail("event stream shard not found")
+
+    def test_cli_recounts_payload_references_even_when_audit_totals_agree(self):
+        self.add_event("observation", event_id="one")
+        self.events.append({**self.events[-1], "eventId": "two", "sequence": 2})
+        self.write_events()
+        self.export()
+        path = self.base / "export" / "manifest.json"
+        doc = json.loads(path.read_text())
+        for shard in doc["shards"]:
+            shard_path = path.parent / shard["archive_relpath"]
+            entries = [json.loads(line) for line in shard_path.read_text().splitlines()]
+            for entry in entries:
+                if entry["source_kind"] != "export_audit":
+                    continue
+                audit = json.dumps({"finding_id": 1, "kind": "missing_payload",
+                                    "detail": {"reference": "sha256:" + "a" * 64}}).encode() + b"\n"
+                (path.parent / entry["archive_relpath"]).write_bytes(audit)
+                entry.update(sha256=hashlib.sha256(audit).hexdigest(), captured_bytes=len(audit),
+                             source_size_at_open=len(audit), complete_line_cutoff=len(audit))
+                encoded = b"".join(json.dumps(e, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                                   for e in entries)
+                shard_path.write_bytes(encoded)
+                shard.update(sha256=hashlib.sha256(encoded).hexdigest(), bytes=len(encoded),
+                             captured_bytes=shard["captured_bytes"] + len(audit))
+                doc["totals"].update(referenced_payloads=2, audit_findings=1,
+                                     captured_bytes=doc["totals"]["captured_bytes"] + len(audit))
+                doc["audit"] = {"findings": 1, "by_kind": {"missing_payload": 1}}
+                path.write_text(json.dumps(doc))
+                command = [sys.executable, str(Path(run_export.__file__).resolve()), "verify",
+                           "--manifest", str(path)]
+                failed = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(failed.returncode, 2, failed.stdout)
+                self.assertIn("event stream totals", failed.stderr)
+                return
+        self.fail("audit shard not found")
+
     def test_audits_missing_corrupt_unavailable_and_outside_run_references(self):
         missing = "sha256:" + "a" * 64
         outside, _ = self.payload({"outside": True})

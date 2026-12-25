@@ -115,7 +115,13 @@ class ManifestTests(unittest.TestCase):
             root = Path(directory)
             entries = []
             fixtures = (
-                ("files/events/run.jsonl", b"{}\n", "event_jsonl"),
+                ("files/events/run.jsonl", json.dumps({
+                    "schemaVersion": 1, "eventId": "one", "runId": "run-a",
+                    "episodeId": "run-a:Atlas", "botId": "Atlas",
+                    "occurredAt": "2026-09-12T00:00:00Z", "kind": "observation",
+                    "sequence": 1, "monotonicMs": 1,
+                    "payloadRef": "sha256:" + digest(b'{"n":0}\n'),
+                }).encode() + b"\n", "event_jsonl"),
                 ("files/payloads/0.json", b'{"n":0}\n', "event_payload"),
                 ("audit/findings.jsonl", b"", "export_audit"),
             )
