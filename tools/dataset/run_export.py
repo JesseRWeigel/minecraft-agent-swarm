@@ -18,7 +18,7 @@ import stat
 import sys
 import tempfile
 
-from manifest import MAX_SHARD_BYTES, MAX_V2_ROOT_BYTES, ManifestReader, strict_decode, verify_manifest
+from manifest import MAX_SHARD_BYTES, MAX_V2_ROOT_BYTES, ManifestReader, safe_archive_file, strict_decode, verify_manifest
 
 
 CHUNK_SIZE = 1024 * 1024
@@ -847,6 +847,45 @@ def export_run(
             db.close()
 
 
+def _require_event_prefix(previous: ManifestReader, current: ManifestReader) -> None:
+    # Same run ID is not evidence of chronological continuity. Compare the
+    # complete captured bytes, including any incomplete final JSONL line.
+    def event_entry(reader: ManifestReader) -> dict:
+        entries = [entry for entry in reader.iter_files() if entry["source_kind"] == "event_jsonl"]
+        if len(entries) != 1:
+            raise ExportError("growth comparison requires one event stream per export")
+        return entries[0]
+
+    old = event_entry(previous)
+    new = event_entry(current)
+    if old["captured_bytes"] > new["captured_bytes"]:
+        raise ExportError("storage growth requires an append-only event prefix (current is shorter)")
+    prefix = hashlib.sha256()
+    full = hashlib.sha256()
+    remaining = old["captured_bytes"]
+    size = 0
+    target = safe_archive_file(current.root, new["archive_relpath"])
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(target, flags), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ExportError("growth event stream is not a regular file")
+        for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
+            size += len(chunk)
+            full.update(chunk)
+            if remaining:
+                take = min(remaining, len(chunk))
+                prefix.update(chunk[:take])
+                remaining -= take
+        after = os.fstat(handle.fileno())
+    if ((before.st_size, before.st_mtime_ns, before.st_ino) !=
+            (after.st_size, after.st_mtime_ns, after.st_ino)
+            or size != new["captured_bytes"] or full.hexdigest() != new["sha256"]):
+        raise ExportError("growth event stream changed during comparison")
+    if remaining or prefix.hexdigest() != old["sha256"]:
+        raise ExportError("storage growth requires an append-only event prefix (bytes differ)")
+
+
 def storage_report(
     manifest_path: Path | str,
     *, previous_manifest: Path | str | None = None,
@@ -855,6 +894,8 @@ def storage_report(
 ) -> dict:
     verified = verify_manifest(manifest_path)
     current_reader = ManifestReader(manifest_path)
+    if current_reader.manifest_sha256 != verified["manifest_sha256"]:
+        raise ExportError("current manifest changed during comparison")
     if current_reader.schema_version != 2:
         raise ExportError("storage reports require a version-2 run export")
     capacity = storage_capacity(current_reader.root)
@@ -869,12 +910,15 @@ def storage_report(
         "growth": None,
     }
     if previous_manifest is not None:
-        verify_manifest(previous_manifest)
+        previous_verified = verify_manifest(previous_manifest)
         previous = ManifestReader(previous_manifest)
+        if previous.manifest_sha256 != previous_verified["manifest_sha256"]:
+            raise ExportError("previous manifest changed during comparison")
         if previous.schema_version != 2:
             raise ExportError("previous storage report must be a version-2 run export")
         if previous.document["run_id"] != current_reader.document["run_id"]:
             raise ExportError("storage growth requires exports from the same run ID")
+        _require_event_prefix(previous, current_reader)
         old = previous.document["totals"]
         report["growth"] = {
             key: totals.get(key, 0) - old.get(key, 0)

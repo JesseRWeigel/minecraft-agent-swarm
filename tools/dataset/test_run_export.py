@@ -395,6 +395,41 @@ class RunExportTests(unittest.TestCase):
         self.assertGreater(report["growth"]["captured_bytes"], 0)
         self.assertEqual(set(report["warnings"]), {"free_bytes_below_threshold", "free_inodes_below_threshold"})
 
+    def test_cli_growth_requires_verified_append_only_event_prefix(self):
+        self.add_event("observation", event_id="event-one")
+        original = self.write_events(terminate=False)
+        self.export(output=self.base / "first", scope="observed_prefix")
+        self.add_event("observation", event_id="event-two")
+        appended = self.write_events()
+        self.export(output=self.base / "second")
+        self.assertTrue(appended.startswith(original))
+
+        def report(current, previous):
+            return subprocess.run(
+                [sys.executable, str(Path(run_export.__file__).resolve()), "report",
+                 "--manifest", str(self.base / current / "manifest.json"),
+                 "--previous-manifest", str(self.base / previous / "manifest.json")],
+                capture_output=True, text=True,
+            )
+
+        good = report("second", "first")
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(json.loads(good.stdout)["growth"]["events"], 2)
+        self.assertEqual(report("second", "second").returncode, 0)
+        self.events[0]["eventId"] = "event-new"
+        rewritten = self.write_events()
+        self.assertEqual(len(rewritten), len(appended))
+        self.export(output=self.base / "rewritten")
+        for current, previous in (("first", "second"), ("rewritten", "second"), ("rewritten", "first")):
+            with self.subTest(current=current, previous=previous):
+                bad = report(current, previous)
+                self.assertEqual(bad.returncode, 2, bad.stdout)
+                self.assertIn("append-only event prefix", bad.stderr)
+                self.assertEqual(bad.stdout, "")
+        self.assertEqual(self.event_file.read_bytes(), rewritten)
+        for name in ("first", "second", "rewritten"):
+            verify_manifest(self.base / name / "manifest.json")
+
     def test_growth_report_rejects_a_different_run(self):
         self.add_event("observation", event_id="event-one")
         self.write_events()
