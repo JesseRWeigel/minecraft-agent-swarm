@@ -430,6 +430,42 @@ def _recorded_actor_start_digest(initial: Any) -> str | None:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _paired_resource_summary(pairs: list[tuple[dict, dict]]) -> dict[str, Any]:
+    """Compare only jointly observed resource measurements, with denominators."""
+    groups = (
+        ("inference", _INFERENCE_METRICS),
+        ("runtime_resources", _RUNTIME_RESOURCE_METRICS),
+        ("engineering", _ENGINEERING_METRICS),
+    )
+    result: dict[str, Any] = {}
+    for group, fields in groups:
+        result[group] = {}
+        for field in fields:
+            before_values, after_values, deltas = [], [], []
+            coverage = dict.fromkeys(("both_known", "baseline_only_known",
+                                      "candidate_only_known", "neither_known"), 0)
+            for before, after in pairs:
+                old, new = before["metrics"][group][field], after["metrics"][group][field]
+                if old is not None and new is not None:
+                    coverage["both_known"] += 1
+                    before_values.append(old)
+                    after_values.append(new)
+                    deltas.append(new - old)
+                elif old is not None:
+                    coverage["baseline_only_known"] += 1
+                elif new is not None:
+                    coverage["candidate_only_known"] += 1
+                else:
+                    coverage["neither_known"] += 1
+            result[group][field] = {
+                **coverage,
+                "baseline_mean": round(mean(before_values), 6) if before_values else None,
+                "candidate_mean": round(mean(after_values), 6) if after_values else None,
+                "mean_delta": round(mean(deltas), 6) if deltas else None,
+            }
+    return {"eligible_pairs": len(pairs), "metrics": result}
+
+
 def _paired_comparison(
     rows: list[dict[str, Any]],
     baseline: str,
@@ -438,6 +474,10 @@ def _paired_comparison(
 ) -> dict[str, Any]:
     statuses = {
         (row["scenario_id"], row["seed"], row["condition_id"]): row["status"]
+        for row in rows
+    }
+    indexed_rows = {
+        (row["scenario_id"], row["seed"], row["condition_id"]): row
         for row in rows
     }
     actor_starts = {
@@ -457,6 +497,7 @@ def _paired_comparison(
     }
     start_coverage = {"matching": 0, "different": 0, "unavailable": 0}
     deltas, scored_deltas, matching_start_scored_deltas = [], [], []
+    matching_scored_pairs, matching_completed_pairs = [], []
     unknown_baseline = unknown_candidate = 0
     for scenario_id, seed in units:
         before = statuses[scenario_id, seed, baseline]
@@ -479,6 +520,11 @@ def _paired_comparison(
             scored_deltas.append(delta)
             if start_status == "matching":
                 matching_start_scored_deltas.append(delta)
+                pair = (indexed_rows[scenario_id, seed, baseline],
+                        indexed_rows[scenario_id, seed, candidate])
+                matching_scored_pairs.append(pair)
+                if before == after == "completed":
+                    matching_completed_pairs.append(pair)
         elif before_scored:
             coverage["baseline_only_scored"] += 1
         elif after_scored:
@@ -505,6 +551,10 @@ def _paired_comparison(
             round(sum(matching_start_scored_deltas) / len(matching_start_scored_deltas), 6)
             if matching_start_scored_deltas else None
         ),
+        "matching_start_resource_comparison": {
+            "both_scored": _paired_resource_summary(matching_scored_pairs),
+            "both_completed": _paired_resource_summary(matching_completed_pairs),
+        },
         "scored_pair_completion_delta": (
             round(sum(scored_deltas) / len(scored_deltas), 6) if scored_deltas else None
         ),

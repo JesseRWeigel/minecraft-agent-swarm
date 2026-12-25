@@ -245,3 +245,21 @@ hashing the supplied archive and accepting that hash as the pin proves nothing
 about its origin. This is artifact integrity binding, not proof of live capture,
 tick accuracy, collector independence, a signed attestation, or contest
 submission readiness.
+
+### Matched resource comparisons
+
+Condition resource means can compare different sets of tasks when measurements
+are missing, trials fail early, or initial observations differ. The paired
+report entry `matching_start_resource_comparison` therefore provides two
+descriptive subsets: `both_scored` (both outcomes adjudicated) and
+`both_completed` (both independently completed), requiring matching non-null
+recorded actor-start hashes in either case. Each subset reports its eligible
+pair count. Within each metric, baseline and candidate means and mean
+candidate-minus-baseline delta use only pairs where **both** values are known.
+Coverage counts distinguish both known, only baseline known, only candidate
+known, and neither known; an empty paired measurement yields null means.
+A negative latency/token/cost delta represents lower measured expenditure on
+the candidate's eligible paired runs, not proof of a general efficiency
+improvement. The success-only subset can be selective, does not replace the
+primary completion or budget results, and matching recorded actors do not
+prove equal world states. The mock fixture does not measure real model cost.
