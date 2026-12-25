@@ -94,7 +94,12 @@ python3 tools/dataset/run_export.py report \
 ```
 
 `report` verifies each supplied export before comparing file, byte, event, and
-payload totals. It only reads the archive and filesystem capacity. Warning
+payload totals. Both exports must have the same run ID, and the entire previous
+event stream (including an incomplete tail) must match a byte prefix of the
+current stream. Rewritten or shorter streams are rejected rather than being
+reported as storage growth. Payloads and audit records may still differ;
+this is not proof of complete episode evidence. It only reads the archive
+and filesystem capacity. Warning
 thresholds are explicit command inputs.
 
 The existing index accepts both version-1 archive manifests and version-2 run
