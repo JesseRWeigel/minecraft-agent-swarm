@@ -329,14 +329,17 @@ export function registerBot(botName: string, bot: Bot): void {
   (bot as any).viewer = new EventEmitter();
 
   (bot as any).viewer.erase = (id: string) => {
+    if (registeredBots.get(botName)?.bot !== bot) return;
     delete primitives[id];
     if (io) io.to(`bot:${botName}`).emit("primitive", { id });
   };
   (bot as any).viewer.drawBoxGrid = (id: string, start: any, end: any, color = "aqua") => {
+    if (registeredBots.get(botName)?.bot !== bot) return;
     primitives[id] = { type: "boxgrid", id, start, end, color };
     if (io) io.to(`bot:${botName}`).emit("primitive", primitives[id]);
   };
   (bot as any).viewer.drawLine = (id: string, points: any, color = 0xff0000) => {
+    if (registeredBots.get(botName)?.bot !== bot) return;
     primitives[id] = { type: "line", id, points, color };
     if (io) io.to(`bot:${botName}`).emit("primitive", primitives[id]);
   };
