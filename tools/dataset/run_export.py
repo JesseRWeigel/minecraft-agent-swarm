@@ -8,7 +8,6 @@ import collections
 import datetime as dt
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -18,20 +17,13 @@ import stat
 import sys
 import tempfile
 
-from manifest import MAX_SHARD_BYTES, MAX_V2_ROOT_BYTES, ManifestReader, safe_archive_file, strict_decode, verify_manifest
+from manifest import (MAX_EVENT_LINE_BYTES, MAX_SHARD_BYTES, MAX_V2_ROOT_BYTES, ManifestReader,
+                      safe_archive_file, scan_events, strict_decode, verify_manifest)
 
 
 CHUNK_SIZE = 1024 * 1024
-MAX_EVENT_LINE_BYTES = 2 * 1024 * 1024
 SAFE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
-EVENT_KINDS = {
-    "model_request",
-    "model_response",
-    "action_started",
-    "action_finished",
-    "observation",
-    "episode_finished",
-}
+
 
 
 class ExportError(RuntimeError):
@@ -204,47 +196,6 @@ def _increment(
     )
 
 
-def _event_schema_errors(event: dict) -> list[str]:
-    errors = []
-    if type(event.get("schemaVersion")) is not int or event.get("schemaVersion") != 1:
-        errors.append("schemaVersion")
-    for field in ("eventId", "runId", "episodeId", "botId", "occurredAt", "kind"):
-        if not isinstance(event.get(field), str) or not event[field]:
-            errors.append(field)
-    if type(event.get("sequence")) is not int or event.get("sequence", 0) < 1:
-        errors.append("sequence")
-    monotonic = event.get("monotonicMs")
-    try:
-        valid_monotonic = (
-            type(monotonic) in (int, float) and monotonic >= 0 and math.isfinite(monotonic)
-        )
-    except OverflowError:
-        # A JSON integer can be larger than a finite duration can represent.
-        valid_monotonic = False
-    if not valid_monotonic:
-        errors.append("monotonicMs")
-    for field in ("actionId", "requestId"):
-        value = event.get(field)
-        if value is not None and (not isinstance(value, str) or not value):
-            errors.append(field)
-    kind = event.get("kind")
-    if not isinstance(kind, str) or kind not in EVENT_KINDS:
-        errors.append("kind")
-    if kind in ("action_started", "action_finished") and not isinstance(event.get("actionId"), str):
-        errors.append("actionId_required")
-    if kind in ("model_request", "model_response") and not isinstance(event.get("requestId"), str):
-        errors.append("requestId_required")
-    occurred = event.get("occurredAt")
-    if isinstance(occurred, str):
-        try:
-            timestamp = dt.datetime.fromisoformat(occurred.replace("Z", "+00:00"))
-            if timestamp.tzinfo is None:
-                errors.append("occurredAt_timezone")
-        except ValueError:
-            errors.append("occurredAt_format")
-    return errors
-
-
 def _extract_evidence_refs(value) -> tuple[list[str], list[str]]:
     found: list[str] = []
     schema_errors: list[str] = []
@@ -270,110 +221,44 @@ def _extract_evidence_refs(value) -> tuple[list[str], list[str]]:
 
 
 def _audit_events(db: sqlite3.Connection, event_file: Path, run_id: str) -> tuple[int, int, tuple[int, int, int, str]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    digest = hashlib.sha256()
-    event_count = 0
-    complete_line_cutoff = 0
-    offset = 0
-    with os.fdopen(os.open(event_file, flags), "rb") as handle:
-        before = os.fstat(handle.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise ExportError("event source is not a regular file")
-        while True:
-            line = handle.readline(MAX_EVENT_LINE_BYTES + 1)
-            if not line:
-                break
-            digest.update(line)
-            offset += len(line)
-            if len(line) > MAX_EVENT_LINE_BYTES:
-                _finding(db, "oversized_event_line", offset=offset)
-                while not line.endswith(b"\n"):
-                    line = handle.readline(CHUNK_SIZE)
-                    if not line:
-                        break
-                    digest.update(line)
-                    offset += len(line)
-                if line.endswith(b"\n"):
-                    complete_line_cutoff = offset
-                continue
-            if not line.endswith(b"\n"):
-                _finding(db, "incomplete_event_tail", offset=offset - len(line), bytes=len(line))
-                break
-            complete_line_cutoff = offset
+    def accepted(event, offset):
+        event_id = event.get("eventId")
+        if not isinstance(event_id, str) or not event_id:
+            _finding(db, "invalid_event_id", sequence=event.get("sequence"))
+        else:
             try:
-                event = strict_decode(line)
-            except ValueError as error:
-                _finding(db, "malformed_event", offset=offset - len(line), error=str(error))
-                continue
-            if not isinstance(event, dict):
-                _finding(db, "invalid_event_schema", offset=offset - len(line))
-                continue
-            schema_errors = _event_schema_errors(event)
-            if schema_errors:
-                _finding(
-                    db,
-                    "invalid_event_schema",
-                    offset=offset - len(line),
-                    fields=sorted(set(schema_errors)),
-                )
-                continue
-            if event.get("runId") != run_id:
-                _finding(db, "event_outside_run", event_id=event.get("eventId"), observed_run_id=event.get("runId"))
-                continue
-            expected_episode_id = f"{run_id}:{event['botId']}"
-            if event["episodeId"] != expected_episode_id:
-                _finding(
-                    db,
-                    "invalid_episode_linkage",
-                    event_id=event["eventId"],
-                    expected_episode_id=expected_episode_id,
-                )
-                continue
-            event_count += 1
-            event_id = event.get("eventId")
-            if not isinstance(event_id, str) or not event_id:
-                _finding(db, "invalid_event_id", sequence=event.get("sequence"))
-            else:
-                try:
-                    db.execute("INSERT INTO event_ids VALUES (?)", (event_id,))
-                except sqlite3.IntegrityError:
-                    _finding(db, "duplicate_event_id", event_id=event_id)
-            episode_id = event.get("episodeId")
-            if isinstance(episode_id, str) and episode_id:
-                db.execute("INSERT OR IGNORE INTO episodes VALUES (?)", (episode_id,))
-            else:
-                _finding(db, "invalid_episode_id", event_id=event_id)
-            payload_ref = event.get("payloadRef")
-            if isinstance(payload_ref, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", payload_ref):
-                payload_hash = payload_ref[7:]
-                db.execute(
-                    "INSERT INTO payload_refs VALUES (?,1) ON CONFLICT(hash) DO UPDATE SET ref_count=ref_count+1",
-                    (payload_hash,),
-                )
-            elif isinstance(payload_ref, str) and payload_ref.startswith("unavailable:"):
-                _finding(db, "unavailable_payload_reference", event_id=event_id, reference=payload_ref)
-            else:
-                _finding(db, "invalid_payload_reference", event_id=event_id)
-            action_id = event.get("actionId")
-            if isinstance(action_id, str) and action_id:
-                if event.get("kind") == "action_started":
-                    _increment(db, "actions", action_id, "starts", event["episodeId"], offset - len(line))
-                elif event.get("kind") == "action_finished":
-                    _increment(db, "actions", action_id, "finishes", event["episodeId"], offset - len(line))
-            request_id = event.get("requestId")
-            if isinstance(request_id, str) and request_id:
-                if event.get("kind") == "model_request":
-                    _increment(db, "requests", request_id, "starts", event["episodeId"], offset - len(line))
-                elif event.get("kind") == "model_response":
-                    _increment(db, "requests", request_id, "finishes", event["episodeId"], offset - len(line))
-        after = os.fstat(handle.fileno())
-    if (before.st_size, before.st_mtime_ns, before.st_ino) != (
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ino,
-    ):
-        raise ExportError("event source changed while auditing")
-    return event_count, complete_line_cutoff, (after.st_size, after.st_mtime_ns, after.st_ino, digest.hexdigest())
+                db.execute("INSERT INTO event_ids VALUES (?)", (event_id,))
+            except sqlite3.IntegrityError:
+                _finding(db, "duplicate_event_id", event_id=event_id)
+        episode_id = event.get("episodeId")
+        if isinstance(episode_id, str) and episode_id:
+            db.execute("INSERT OR IGNORE INTO episodes VALUES (?)", (episode_id,))
+        else:
+            _finding(db, "invalid_episode_id", event_id=event_id)
+        payload_ref = event.get("payloadRef")
+        if isinstance(payload_ref, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", payload_ref):
+            payload_hash = payload_ref[7:]
+            db.execute(
+                "INSERT INTO payload_refs VALUES (?,1) ON CONFLICT(hash) DO UPDATE SET ref_count=ref_count+1",
+                (payload_hash,),
+            )
+        elif isinstance(payload_ref, str) and payload_ref.startswith("unavailable:"):
+            _finding(db, "unavailable_payload_reference", event_id=event_id, reference=payload_ref)
+        else:
+            _finding(db, "invalid_payload_reference", event_id=event_id)
+        action_id = event.get("actionId")
+        if isinstance(action_id, str) and action_id:
+            if event.get("kind") == "action_started":
+                _increment(db, "actions", action_id, "starts", event["episodeId"], offset)
+            elif event.get("kind") == "action_finished":
+                _increment(db, "actions", action_id, "finishes", event["episodeId"], offset)
+        request_id = event.get("requestId")
+        if isinstance(request_id, str) and request_id:
+            if event.get("kind") == "model_request":
+                _increment(db, "requests", request_id, "starts", event["episodeId"], offset)
+            elif event.get("kind") == "model_response":
+                _increment(db, "requests", request_id, "finishes", event["episodeId"], offset)
+    return scan_events(event_file, run_id, lambda kind, **detail: _finding(db, kind, **detail), accepted)
 
 
 def _walk_payloads(db: sqlite3.Connection, payload_root: Path) -> None:

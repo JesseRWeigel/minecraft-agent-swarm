@@ -93,6 +93,14 @@ python3 tools/dataset/run_export.py report \
   --warn-free-inodes 100000
 ```
 
+Verification independently recounts accepted physical event rows (including
+duplicate event IDs), distinct episode IDs and distinct well-formed payload
+references in the archived event stream using the exporter's acceptance rules.
+It also validates the reported last complete-line cutoff, even when a partial
+tail was retained. This checks internal archive consistency, not authenticity
+or independent episode completion.
+
+
 `report` verifies each supplied export before comparing file, byte, event, and
 payload totals. Both exports must have the same run ID, and the entire previous
 event stream (including an incomplete tail) must match a byte prefix of the
