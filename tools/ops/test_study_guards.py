@@ -266,6 +266,100 @@ esac
         ledger = [json.loads(line) for line in (self.root / 'ops/interventions.jsonl').read_text().splitlines()]
         self.assertTrue(all(row['by'] == 'Codex reviewer' for row in ledger))
 
+    def test_ambiguous_state_is_rejected_by_operational_readers(self):
+        state = self.root / 'ops/state.json'
+        self.fake('node', 'echo invoked >> rcon-calls; exit 7')
+        for raw in ['{"mode":"maintenance","mode":"live"}',
+                    '{"mode":"live","trial":"a","trial":"b"}',
+                    '{"mode":"live","trial":"contains space"}',
+                    '{"mode":"live","padding":NaN}',
+                    '{"mode":"live","padding":"' + 'x' * 65536 + '"}',
+                    '{"mode":"evaluation","trial":null}']:
+            with self.subTest(raw=raw[:100]):
+                state.write_text(raw)
+                self.assertNotEqual(self.run_script('run-swarm.sh').returncode, 0)
+                health = self.run_script('swarm-health.sh')
+                self.assertNotEqual(health.returncode, 0)
+                self.assertIn('OPS_MODE=invalid', health.stdout)
+                self.assertNotEqual(self.run_script('ops-state.sh', 'status').returncode, 0)
+                self.assertNotEqual(self.run_script('backup-world.sh').returncode, 0)
+                self.assertFalse((self.root / 'rcon-calls').exists())
+                self.assertFalse((self.root / 'backups').exists())
+
+    def test_invalid_state_cannot_be_logged_or_replaced(self):
+        state = self.root / 'ops/state.json'
+        raw = '{"mode":"evaluation","trial":"a","trial":"b"}'
+        for args in [('log', 'infra', 'fixture'), ('exit-evaluation',),
+                     ('enter-maintenance', 'fixture'), ('exit-maintenance',),
+                     ('enter-evaluation', 'new-trial')]:
+            with self.subTest(args=args):
+                state.write_text(raw)
+                self.assertNotEqual(self.run_script('ops-state.sh', *args).returncode, 0)
+                self.assertEqual(state.read_text(), raw)
+                self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
+
+    def test_invalid_trial_cannot_be_written_by_enter_evaluation(self):
+        state = self.root / 'ops/state.json'
+        before = state.read_bytes()
+        for trial in ['contains space', '../escape', 'x' * 129]:
+            with self.subTest(trial=trial):
+                self.assertNotEqual(self.run_script('ops-state.sh', 'enter-evaluation', trial).returncode, 0)
+                self.assertEqual(state.read_bytes(), before)
+                self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
+
+    def test_symlink_or_fifo_state_cannot_be_read(self):
+        state = self.root / 'ops/state.json'
+        target = self.root / 'target.json'
+        target.write_bytes(state.read_bytes())
+        state.unlink()
+        state.symlink_to(target)
+        self.assertNotEqual(self.run_script('ops-state.sh', 'status').returncode, 0)
+        state.unlink()
+        os.mkfifo(state)
+        self.assertNotEqual(self.run_script('ops-state.sh', 'status').returncode, 0)
+
+    def test_valid_status_log_and_exit_use_trial_context(self):
+        self.state('evaluation', 'trial-valid')
+        result = self.run_script('ops-state.sh', 'status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('OPS_MODE=evaluation', result.stdout)
+        self.assertIn('trial-valid', result.stdout)
+        self.assertEqual(self.run_script('ops-state.sh', 'log', 'infra', 'fixture').returncode, 0)
+        self.assertEqual(self.run_script('ops-state.sh', 'exit-evaluation').returncode, 0)
+        logs = [json.loads(line) for line in (self.root / 'ops/interventions.jsonl').read_text().splitlines()]
+        self.assertEqual([(item['study_mode'], item['trial']) for item in logs],
+                         [('evaluation', 'trial-valid'), ('live', 'trial-valid')])
+
+    @unittest.skipUnless(shutil.which('zstd'), 'requires zstd for archive verification')
+    def test_valid_evaluation_backup_records_archive_and_mode(self):
+        self.state('evaluation', 'trial-valid')
+        self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
+        self.fake('sleep', 'exit 0')
+        server = self.root / 'server'
+        for dimension in ['ai-world', 'ai-world_nether', 'ai-world_the_end']:
+            folder = server / dimension
+            folder.mkdir(parents=True)
+            (folder / 'level.dat').write_text(dimension)
+            (folder / 'session.lock').write_text('lock')
+        for name in ['server.properties', 'usercache.json', 'ops.json', 'whitelist.json']:
+            (server / name).write_text('fixture')
+        result = self.run_script('backup-world.sh', 'fixture')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = (self.root / 'backups/MANIFEST.tsv').read_text().strip().split(chr(9))
+        archive = self.root / 'backups' / fields[1]
+        self.assertEqual(int(fields[2]), archive.stat().st_size)
+        self.assertEqual(fields[3], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual(fields[-1], 'fixture/evaluation')
+        contents = subprocess.run(['tar', '--zstd', '-tf', str(archive)],
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertNotIn('session.lock', contents)
+        for dimension in ['ai-world', 'ai-world_nether', 'ai-world_the_end']:
+            self.assertIn(dimension + '/level.dat', contents)
+        ledger = json.loads((self.root / 'ops/interventions.jsonl').read_text())
+        self.assertEqual(ledger['study_mode'], 'evaluation')
+        self.assertEqual(ledger['sha256'], fields[3])
+        self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
+
     def test_invalid_backup_mode_fails_before_rcon_or_backup_creation(self):
         (self.root / 'ops/state.json').write_text('{')
         self.fake('node', 'echo invoked >> rcon-calls; exit 7')
