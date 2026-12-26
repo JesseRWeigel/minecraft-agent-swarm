@@ -65,7 +65,9 @@ own contributions separately from what the bots earned.
 
 ### Research-window safeguards
 
-Mode writes are staged, validated and atomically renamed. An unreadable,
+Operations scripts require Python 3 and jq and use the same strict state reader
+as the supervisor. Mode writes validate the previous and proposed state before
+atomic rename. An unreadable,
 missing or unrecognized mode blocks the supervisor and produces
 `OPS_MODE=invalid` / `ALERTS=ops_state_invalid` in the health check.
 The supervisor checks mode again immediately before each launch, including

@@ -13,10 +13,10 @@ LEDGER=ops/interventions.jsonl
 OPERATOR=${OPS_BY:-Claude (operator)}
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 source scripts/ops-mode.sh
-mode() { ops_mode "$STATE"; }
 # Stage and validate before same-directory atomic rename. A failed jq producer
 # must leave the previous mode intact, and readers must never see a partial JSON.
 write_state() (
+  ops_mode "$STATE" >/dev/null
   temporary=$(mktemp ops/.state.XXXXXX)
   trap 'rm -f -- "$temporary"' EXIT
   cat > "$temporary"
@@ -27,8 +27,9 @@ write_state() (
 
 case "${1:-status}" in
   status)
-    current_mode=$(mode)
-    cat "$STATE"; echo; echo "OPS_MODE=$current_mode";;
+    snapshot=$(ops_context "$STATE" full)
+    current_mode=$(jq -r '.mode' <<< "$snapshot")
+    printf '%s\n\nOPS_MODE=%s\n' "$snapshot" "$current_mode";;
   enter-maintenance)
     reason="${2:-planned maintenance}"
     jq -n --arg m maintenance --arg s "$(now)" --arg r "$reason" --arg b "${OPS_BY:-Claude (operator)}" \
@@ -45,14 +46,17 @@ case "${1:-status}" in
     jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg t "$trial" --arg r "$note" '{ts_utc:$ts,kind:"state",reason:("enter evaluation "+$t+": "+$r),changes:["ops/state.json"],study_mode:"evaluation",trial:$t,by:$operator,trial_validity:"trial start"}' >> "$LEDGER"
     echo "evaluation $trial entered: code, prompts and policies are frozen";;
   exit-evaluation)
-    trial=$(jq -r '.trial // "unknown"' "$STATE")
+    snapshot=$(ops_context "$STATE")
+    trial=$(jq -r '.trial // "unknown"' <<< "$snapshot")
     jq -n --arg m live --arg s "$(now)" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:"live campaign (observational)",by:$b,trial:null}' | write_state
     jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg t "$trial" '{ts_utc:$ts,kind:"state",reason:("exit evaluation "+$t),changes:["ops/state.json"],study_mode:"live",trial:$t,by:$operator,trial_validity:"trial end"}' >> "$LEDGER"
     echo "evaluation $trial ended, back to live";;
   log)
-    current_mode=$(mode)
+    snapshot=$(ops_context "$STATE")
+    current_mode=$(jq -r '.mode' <<< "$snapshot")
+    trial=$(jq -r '.trial // empty' <<< "$snapshot")
     # ops-state.sh log <kind> <reason> [changes] [commit] [run] [restart_utc] [validity-note]
-    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg k "${2:?kind}" --arg r "${3:?reason}" --arg c "${4:-}" --arg commit "${5:-}" --arg run "${6:-}" --arg rst "${7:-}" --arg v "${8:-}" --arg m "$current_mode" --arg t "$(jq -r '.trial // empty' "$STATE")" \
+    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg k "${2:?kind}" --arg r "${3:?reason}" --arg c "${4:-}" --arg commit "${5:-}" --arg run "${6:-}" --arg rst "${7:-}" --arg v "${8:-}" --arg m "$current_mode" --arg t "$trial" \
       '{ts_utc:$ts,kind:$k,reason:$r,changes:($c|split(",")|map(select(length>0))),commit:$commit,run:($run|tonumber? // null),restart_utc:$rst,restart_source:"supervisor log",deploy_point:"hourly cycle restart",by:$operator,study_mode:$m,trial:(if $t=="" then null else $t end),trial_validity:(if $v=="" then null else $v end)}' >> "$LEDGER"
     echo "logged";;
   *) echo "usage: $0 status|enter-maintenance <reason>|exit-maintenance|enter-evaluation <trial> [note]|exit-evaluation|log <kind> <reason> [changes] [commit] [run] [restart_utc] [validity]"; exit 2;;
