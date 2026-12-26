@@ -162,10 +162,22 @@ SESSION=$(ls -t logs/sessions/*.json 2>/dev/null | head -1)
 if [[ -n "$SESSION" ]]; then
   echo "SESSION=$(basename "$SESSION" .json)"
   # Sum deaths and deposits across bots without needing jq.
-  STATS=$(python3 - "$SESSION" <<'PY' 2>/dev/null || true
+  if ! STATS=$(python3 - "$SESSION" <<'PY' 2>/dev/null
 import json, sys
 d = json.load(open(sys.argv[1]))
-bots = d.get("perBot", {})
+# A failed or partial session read must not masquerade as zero activity.
+if not isinstance(d, dict) or not isinstance(d.get("perBot"), dict):
+    raise ValueError("invalid session stats")
+bots = d["perBot"]
+if not isinstance(d.get("milestones", []), list):
+    raise ValueError("invalid milestones")
+for bot in bots.values():
+    if not isinstance(bot, dict):
+        raise ValueError("invalid bot stats")
+    for key in ("actions", "successes", "deaths", "deposits", "itemsDeposited"):
+        value = bot.get(key, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError("invalid bot counter")
 tot = lambda k: sum(b.get(k, 0) for b in bots.values())
 acts, succ = tot("actions"), tot("successes")
 print(f"DEATHS={tot('deaths')}")
@@ -183,7 +195,14 @@ if by_bot:
     print(f"DEATHS_BY_BOT={by_bot}")
 print(f"MILESTONES={len(d.get('milestones', []))}")
 PY
-)
+); then
+    # Keep the preceding good sample intact so the next successful check
+    # compares against real counters, not invented zeros.
+    echo "SESSION_STATS=unavailable"
+    ALERTS+=("session_stats_invalid")
+    echo "ALERTS=$(IFS=,; echo "${ALERTS[*]}")"
+    exit 1
+  fi
   echo "$STATS"
 
   # A swarm that only withdraws drains its own stash. deposit_stash bounced 66
