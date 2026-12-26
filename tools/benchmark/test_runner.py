@@ -1428,6 +1428,26 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), original)
             self.assertEqual(list(Path(raw).iterdir()), [output])
 
+    @unittest.skipUnless(hasattr(os, "pathconf"), "requires filesystem name limit")
+    def test_cli_invalid_output_name_returns_controlled_error_without_artifacts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            limit = os.pathconf(raw, "PC_NAME_MAX")
+            if not 32 <= limit <= 1024:
+                self.skipTest("no practical filename limit available")
+            previous = Path(raw) / "previous.json"
+            previous.write_bytes(b"previous report\n")
+            output = Path(raw) / ("r" * (limit - 4) + ".json")
+            result = subprocess.run(
+                [sys.executable, "-m", "tools.benchmark.runner", "run",
+                 "--manifest", str(FIXTURE), "--output", str(output)],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("benchmark error: could not write report:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(list(Path(raw).iterdir()), [previous])
+            self.assertEqual(previous.read_bytes(), b"previous report\n")
+
     @staticmethod
     def write_json(path, value):
         path.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n", encoding="utf-8")
