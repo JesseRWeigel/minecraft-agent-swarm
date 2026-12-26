@@ -800,7 +800,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"{report['summary']['trial_count']} frozen runs"
             )
         else:
-            _write_new_json(args.output, report)
+            try:
+                _write_new_json(args.output, report)
+            except OSError as exc:
+                raise BenchmarkError(f"could not write report: {args.output}: {exc}") from exc
             print(f"wrote {args.output}")
     except BenchmarkError as exc:
         print(f"benchmark error: {exc}", file=__import__("sys").stderr)
