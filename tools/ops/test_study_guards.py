@@ -196,6 +196,46 @@ exit 143
         self.assertIn('OPS_MODE=invalid', result.stdout)
         self.assertIn('ops_state_invalid', result.stdout)
 
+    def test_health_preserves_last_good_session_on_bad_snapshot(self):
+        # Read-only synthetic process/socket metadata; no Minecraft or model.
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 800;;
+  *etime*) echo 00:13:20;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB localhost:25565 users:(node,pid=1)"; done')
+        self.env['TMPDIR'] = str(self.root)
+        sessions = self.root / 'logs/sessions'
+        sessions.mkdir(parents=True)
+        session = sessions / 'test.json'
+        good = {'perBot': {'Atlas': {'actions': 8, 'successes': 6,
+                                   'deaths': 1, 'deposits': 2, 'itemsDeposited': 9}},
+                'milestones': []}
+        session.write_text(json.dumps(good))
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('ACTION_SUCCESS_PCT=75', result.stdout)
+        state = self.root / 'swarm-health-prev.txt'
+        before = state.read_bytes()
+        for invalid in ['{', '{}', '{"perBot":null}', '{"perBot":{"Atlas":{"deaths":-1}}}',
+                        '{"perBot":{"Atlas":{"actions":true}}}']:
+            with self.subTest(invalid=invalid):
+                session.write_text(invalid)
+                result = self.run_script('swarm-health.sh')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('session_stats_invalid', result.stdout)
+                self.assertNotIn('ALERTS=none', result.stdout)
+                self.assertEqual(state.read_bytes(), before)
+        session.write_text(json.dumps(good))
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('DELTA_ACTIONS=0 DELTA_DEPOSITS=0 DELTA_DEATHS=0', result.stdout)
+
     def test_failed_state_write_preserves_previous_mode(self):
         before = (self.root / 'ops/state.json').read_bytes()
         self.fake('jq', 'exit 9')
