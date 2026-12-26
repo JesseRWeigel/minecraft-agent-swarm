@@ -21,7 +21,7 @@
       "files": [
         {
           "path": "tools/benchmark/manifest.py",
-          "sha256": "631911f193bb2cc164d322dac46254d1cf019ede74bc677a3a63a8843db1feaa"
+          "sha256": "ea681f83c8b8113999e85aff33390bfbf591211483421b373758bc22464aa063"
         },
         {
           "path": "tools/benchmark/predicates.py",

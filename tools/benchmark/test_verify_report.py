@@ -86,6 +86,42 @@ class VerifyReportCliTests(unittest.TestCase):
             self.assertIn("not a regular file", result.stderr)
         self.assertFalse(missing.exists())
 
+    def test_input_path_errors_fail_closed_in_runner_and_verifier(self):
+        original_manifest = self.manifest.read_bytes()
+        output = self.report.with_name("new-report.json")
+        # A moved bundle, damaged directory tree, or invalid exporter reference
+        # must produce the same controlled error in both public entry points.
+        direct_paths = (
+            self.bundle / ("x" * 300),
+            self.manifest / "child.json",
+        )
+        references = ("x" * 300, "model.json/child.json", "bad\x00name.json")
+        for path, reference in (
+            *((path, None) for path in direct_paths),
+            *((self.manifest, reference) for reference in references),
+        ):
+            self.manifest.write_bytes(original_manifest)
+            if reference is not None:
+                manifest = json.loads(original_manifest)
+                manifest["model_manifest"]["path"] = reference
+                self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+            before = self.manifest.read_bytes()
+            for module, args in (
+                ("runner", ("validate", "--manifest", str(path))),
+                ("runner", ("run", "--manifest", str(path), "--output", str(output))),
+                ("verify_report", ("--manifest", str(path), "--report", str(self.report))),
+            ):
+                with self.subTest(path=path, reference=reference, module=module, args=args):
+                    result = self.run_module(module, *args)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("benchmark error:", result.stderr)
+                    self.assertIn("model_manifest" if reference is not None else "experiment", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(output.exists())
+                    self.assertEqual(self.report.read_bytes(), self.original)
+                    self.assertEqual(self.manifest.read_bytes(), before)
+
     def test_a_different_valid_frozen_bundle_rejects_original_report(self):
         observation = self.bundle / "observations.json"
         document = json.loads(observation.read_text())

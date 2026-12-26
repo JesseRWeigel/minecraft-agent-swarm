@@ -82,13 +82,18 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
         info = path.lstat()
     except FileNotFoundError as exc:
         raise ManifestError(f"{label} does not exist: {path}") from exc
+    except (OSError, ValueError) as exc:
+        raise ManifestError(f"could not inspect {label}: {str(path)!r}: {exc}") from exc
     if stat.S_ISLNK(info.st_mode):
         raise ManifestError(f"{label} may not be a symlink: {path}")
     if not stat.S_ISREG(info.st_mode):
         raise ManifestError(f"{label} must be a regular file: {path}")
     if info.st_size > MAX_JSON_BYTES:
         raise ManifestError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
-    raw = path.read_bytes()
+    try:
+        raw = path.read_bytes()
+    except (OSError, ValueError) as exc:
+        raise ManifestError(f"could not read {label}: {str(path)!r}: {exc}") from exc
     digest = hashlib.sha256(raw).hexdigest()
     def reject_constant(value: str) -> None:
         raise ManifestError(f"{label} contains non-finite JSON constant: {value}")
@@ -214,7 +219,11 @@ def _resolve_ref(base: Path, ref: Any, label: str) -> tuple[dict[str, Any], str]
     current = base
     for part in pure.parts:
         current = current / part
-        if current.is_symlink():
+        try:
+            is_symlink = current.is_symlink()
+        except (OSError, ValueError) as exc:
+            raise ManifestError(f"could not inspect {label}: {relative!r}: {exc}") from exc
+        if is_symlink:
             raise ManifestError(f"{label} path may not contain a symlink: {relative}")
     value, actual_hash = _read_json(candidate, label)
     if actual_hash != expected_hash:
