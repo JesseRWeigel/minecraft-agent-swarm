@@ -196,6 +196,51 @@ exit 143
         self.assertIn('OPS_MODE=invalid', result.stdout)
         self.assertIn('ops_state_invalid', result.stdout)
 
+    def test_health_cannot_claim_healthy_when_socket_probe_fails(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 60;;
+  *etime*) echo 00:01:00;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'echo "ss: permission denied" >&2; exit 1')
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('socket_probe_unavailable', result.stdout)
+        self.assertIn('BOTS_CONNECTED=unavailable', result.stdout)
+        self.assertNotIn('ALERTS=none', result.stdout)
+
+    def test_health_counts_only_exact_worker_pid_and_minecraft_port(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 600;;
+  *etime*) echo 00:10:00;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', """
+echo 'ESTAB 0 0 127.0.0.1:40000 127.0.0.1:25565 users:(("node",pid=1,fd=12))'
+for i in 10 11 12 13; do
+  echo "ESTAB 0 0 127.0.0.1:40000 127.0.0.1:25565 users:((node,pid=$i,fd=12))"
+done
+echo 'ESTAB 0 0 127.0.0.1:40000 127.0.0.1:2556 users:((node,pid=1,fd=25565))'
+echo 'SYN-SENT 0 0 127.0.0.1:40000 127.0.0.1:25565 users:((node,pid=1,fd=13))'
+echo 'ESTAB 0 0 127.0.0.1:40000 150.171.1.1:443 users:((node,pid=1,fd=14))'
+echo 'ESTAB 0 0 127.0.0.1:40000 150.171.1.1:443 users:((node,pid=10,fd=14))'
+""")
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('BOTS_CONNECTED=1', result.stdout)
+        self.assertIn('MS_SOCKETS=1', result.stdout)
+        self.assertIn('bots_disconnected_1_of_5', result.stdout)
+
     def test_health_preserves_last_good_session_on_bad_snapshot(self):
         # Read-only synthetic process/socket metadata; no Minecraft or model.
         self.fake('ps', """
@@ -208,7 +253,7 @@ esac
 """)
         self.fake('pgrep', 'exit 0')
         self.fake('readlink', 'exit 1')
-        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB localhost:25565 users:(node,pid=1)"; done')
+        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB 0 0 localhost:40000 localhost:25565 users:(node,pid=1)"; done')
         self.env['TMPDIR'] = str(self.root)
         sessions = self.root / 'logs/sessions'
         sessions.mkdir(parents=True)
