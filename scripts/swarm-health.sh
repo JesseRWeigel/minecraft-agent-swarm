@@ -77,24 +77,33 @@ fi
 
 # ── Sockets (leak regression guard) ────────────────────────────────────────
 SOCKETS=$(ls -l "/proc/$WORKER/fd" 2>/dev/null | grep -c socket)
-MS_SOCKETS=$(ss -tanp 2>/dev/null | grep "pid=$WORKER" | grep -cE '150\.171\.')
-MC_SOCKETS=$(ss -tanp 2>/dev/null | grep "pid=$WORKER" | grep -c 25565)
-
 echo "SOCKETS=$SOCKETS"
-echo "MS_SOCKETS=$MS_SOCKETS"
-echo "BOTS_CONNECTED=$MC_SOCKETS"
-
-# One shared TTS connection is correct. Anything more means close() regressed.
-(( MS_SOCKETS > 2 )) && ALERTS+=("tts_socket_leak_${MS_SOCKETS}")
 (( SOCKETS > 200 )) && ALERTS+=("socket_count_high_${SOCKETS}")
-# Grace period. Bots launch 10s apart, so any check landing in the first
-# ~2 minutes sees a partial roster and cries wolf. This false-fired three times
-# during startup, and an alert that routinely fires on healthy systems trains
-# you to ignore alerts.
-if (( UPTIME_RAW > 120 )); then
-  (( MC_SOCKETS < 5 )) && ALERTS+=("bots_disconnected_${MC_SOCKETS}_of_5")
-elif (( MC_SOCKETS < 5 )); then
-  echo "BOTS_STILL_CONNECTING=${MC_SOCKETS}_of_5"
+
+# Capture a single socket snapshot so both counts refer to the same instant.
+# A failed probe is not zero connections (especially during startup grace).
+if SOCKET_SNAPSHOT=$(ss -tanp 2>/dev/null); then
+  # Match the complete PID token, not a prefix such as pid=1 in pid=10.
+  # Inspect peer endpoints, not port-like strings in process metadata.
+  MS_SOCKETS=$(awk -v pid="$WORKER" '$0 ~ ("pid=" pid "([,)]|$)") && $5 ~ /150\.171\./ {n++} END {print n+0}' <<< "$SOCKET_SNAPSHOT")
+  MC_SOCKETS=$(awk -v pid="$WORKER" '$0 ~ ("pid=" pid "([,)]|$)") && $1 == "ESTAB" && $5 ~ /:25565$/ {n++} END {print n+0}' <<< "$SOCKET_SNAPSHOT")
+
+  echo "MS_SOCKETS=$MS_SOCKETS"
+  echo "BOTS_CONNECTED=$MC_SOCKETS"
+
+  # One shared TTS connection is correct. Anything more means close() regressed.
+  (( MS_SOCKETS > 2 )) && ALERTS+=("tts_socket_leak_${MS_SOCKETS}")
+  # Grace period. Bots launch 10s apart, so any check landing in the first
+  # ~2 minutes sees a partial roster and cries wolf.
+  if (( UPTIME_RAW > 120 )); then
+    (( MC_SOCKETS < 5 )) && ALERTS+=("bots_disconnected_${MC_SOCKETS}_of_5")
+  elif (( MC_SOCKETS < 5 )); then
+    echo "BOTS_STILL_CONNECTING=${MC_SOCKETS}_of_5"
+  fi
+else
+  echo "MS_SOCKETS=unavailable"
+  echo "BOTS_CONNECTED=unavailable"
+  ALERTS+=("socket_probe_unavailable")
 fi
 
 # ── Log-derived activity ───────────────────────────────────────────────────
