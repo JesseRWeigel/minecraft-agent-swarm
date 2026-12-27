@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -360,6 +361,40 @@ esac
         self.assertEqual(self.run_script('ops-state.sh', 'exit-evaluation').returncode, 0)
         logs = [json.loads(line) for line in ledger.read_text().splitlines()]
         self.assertEqual([item['trial'] for item in logs], ['original', 'original'])
+
+    def test_competing_evaluation_starts_cannot_erase_first_trial(self):
+        # Delay the first jq producer after the transition check, making a
+        # second invocation overlap the check/write window predictably.
+        real_jq = shutil.which('jq')
+        self.assertIsNotNone(real_jq)
+        self.fake('jq', f'''
+if [[ "$1" == "-n" && "$*" == *first-trial* ]]; then
+  touch first-producer
+  sleep 1
+fi
+exec {real_jq} "$@"
+''')
+        first = subprocess.Popen(
+            ['bash', str(self.root / 'scripts/ops-state.sh'), 'enter-evaluation', 'first-trial'],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.root / 'first-producer').exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / 'first-producer').exists())
+            second = self.run_script('ops-state.sh', 'enter-evaluation', 'second-trial')
+            out, err = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, out + err)
+            self.assertNotEqual(second.returncode, 0, second.stdout + second.stderr)
+            state = json.loads((self.root / 'ops/state.json').read_text())
+            ledger = [json.loads(line) for line in (self.root / 'ops/interventions.jsonl').read_text().splitlines()]
+            self.assertEqual(state['trial'], 'first-trial')
+            self.assertEqual([row['trial'] for row in ledger], ['first-trial'])
+        finally:
+            if first.poll() is None:
+                first.kill()
+                first.communicate()
 
     def test_exit_requires_matching_current_mode(self):
         state = self.root / 'ops/state.json'
