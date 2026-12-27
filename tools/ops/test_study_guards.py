@@ -343,6 +343,38 @@ esac
                 self.assertEqual(state.read_text(), raw)
                 self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
 
+    def test_invalid_transition_preserves_active_trial_and_ledger(self):
+        self.assertEqual(self.run_script('ops-state.sh', 'enter-evaluation', 'original').returncode, 0)
+        state = self.root / 'ops/state.json'
+        ledger = self.root / 'ops/interventions.jsonl'
+        before = state.read_bytes(), ledger.read_bytes()
+        for args in [('enter-maintenance', 'mistake'), ('exit-maintenance',),
+                     ('enter-evaluation', 'replacement')]:
+            with self.subTest(args=args):
+                state.write_bytes(before[0])
+                ledger.write_bytes(before[1])
+                result = self.run_script('ops-state.sh', *args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('evaluation', result.stderr)
+                self.assertEqual((state.read_bytes(), ledger.read_bytes()), before)
+        self.assertEqual(self.run_script('ops-state.sh', 'exit-evaluation').returncode, 0)
+        logs = [json.loads(line) for line in ledger.read_text().splitlines()]
+        self.assertEqual([item['trial'] for item in logs], ['original', 'original'])
+
+    def test_exit_requires_matching_current_mode(self):
+        state = self.root / 'ops/state.json'
+        ledger = self.root / 'ops/interventions.jsonl'
+        for mode, action in [('live', 'exit-evaluation'), ('live', 'exit-maintenance'),
+                             ('maintenance', 'exit-evaluation')]:
+            with self.subTest(mode=mode, action=action):
+                self.state(mode)
+                before = state.read_bytes()
+                result = self.run_script('ops-state.sh', action)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(mode, result.stderr)
+                self.assertEqual(state.read_bytes(), before)
+                self.assertFalse(ledger.exists())
+
     def test_invalid_trial_cannot_be_written_by_enter_evaluation(self):
         state = self.root / 'ops/state.json'
         before = state.read_bytes()
