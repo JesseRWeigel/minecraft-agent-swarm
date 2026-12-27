@@ -72,6 +72,13 @@ def valid_row(row):
     decision = row.get('decision')
     if not isinstance(decision, dict) or not isinstance(decision.get('action'), str): return False
     if not isinstance(decision.get('params', {}), dict): return False
+    # Escaped lone surrogates can survive JSON decoding but cannot be bound
+    # as SQLite TEXT. Exclude that row rather than abort the entire archive.
+    try:
+        for value in (row['bot'], row['timestamp'], decision['action']):
+            value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
     try:
         stamp = datetime.datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00'))
         if stamp.tzinfo is None: return False
