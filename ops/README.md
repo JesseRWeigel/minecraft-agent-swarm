@@ -65,12 +65,15 @@ own contributions separately from what the bots earned.
 
 ### Research-window safeguards
 
-Operations scripts require Python 3 and jq and use the same strict state reader
+Operations scripts require Python 3 and jq; the state CLI also requires flock.
+They use the same strict state reader
 as the supervisor. Mode writes validate the previous and proposed state before
 atomic rename. An active evaluation must be ended explicitly with
 `exit-evaluation` before changing modes or starting another trial. Exit commands
 require the matching active mode; rejected transitions leave both state and
-ledger untouched. These guards are not a lock for concurrent operators. An unreadable,
+ledger untouched. The state CLI serializes transitions and context-dependent ledger writes using
+an exclusive lock on the operations directory. This does not lock direct file
+edits or other scripts, nor make state and ledger writes transactional. An unreadable,
 missing or unrecognized mode blocks the supervisor and produces
 `OPS_MODE=invalid` / `ALERTS=ops_state_invalid` in the health check.
 The supervisor checks mode again immediately before each launch, including
