@@ -102,6 +102,29 @@ class IndexTests(unittest.TestCase):
         summary=build_index(self.manifest,self.output)
         self.assertEqual(summary['exclusions_by_reason'],{'invalid_json':2})
 
+    def test_build_cli_excludes_unencodable_text_without_losing_valid_rows(self):
+        rows = [
+            row(bot="Atlas"),
+            row(bot="bad" + chr(0xd800)),
+            row(action="bad" + chr(0xdfff)),
+            row(bot="Flora \U0001f331"),
+        ]
+        data = b"".join(json.dumps(value).encode() + b"\n" for value in rows)
+        self.fixture(data)
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("index.py")),
+             "build", "--manifest", str(self.manifest), "--output", str(self.output)],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual((summary["source_lines"], summary["records"], summary["excluded"]), (4, 2, 2))
+        self.assertEqual(summary["exclusions_by_reason"], {"invalid_schema": 2})
+        with sqlite3.connect(self.output) as db:
+            self.assertEqual(db.execute("SELECT bot FROM records ORDER BY line_no").fetchall(),
+                             [("Atlas",), ("Flora \U0001f331",)])
+        self.assertEqual(self.source.read_bytes(), data)
+
     def test_output_inside_archive_rejected(self):
         self.fixture(b'')
         with self.assertRaises(ValueError):build_index(self.manifest,self.archive/'new.sqlite')
