@@ -41,6 +41,15 @@ require_transition() {
   esac
 }
 
+# Serialize transitions and context-dependent ledger writes across this CLI.
+# Lock the stable directory rather than state.json, whose inode is replaced
+# on each atomic write. The lock is released automatically on process exit.
+case "${1:-status}" in
+  enter-maintenance|exit-maintenance|enter-evaluation|exit-evaluation|log)
+    exec 9<ops
+    flock -x 9;;
+esac
+
 case "${1:-status}" in
   status)
     snapshot=$(ops_context "$STATE" full)
