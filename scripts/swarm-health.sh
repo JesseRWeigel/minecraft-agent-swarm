@@ -274,7 +274,7 @@ PY
   STATE_FILE="${TMPDIR:-/tmp}/swarm-health-prev.txt"
   PREV_SESSION=""; PREV_DEPOSITS=""; PREV_DEATHS=""; PREV_ACTIONS=""; PREV_ITEMS="0"; PREV_TS=""
   PREV_DEATHS_BY_BOT=""
-  [[ -r "$STATE_FILE" ]] && source "$STATE_FILE"
+  [[ -f "$STATE_FILE" && -r "$STATE_FILE" ]] && source "$STATE_FILE"
 
   SESSION_ID=$(basename "$SESSION" .json)
   if [[ "$PREV_SESSION" == "$SESSION_ID" && -n "$PREV_DEPOSITS" && -n "$PREV_ACTIONS" ]]; then
@@ -354,7 +354,10 @@ PY
     fi
   fi
 
-  cat > "$STATE_FILE" <<STATE
+  # Save a complete sample beside the previous one before replacing it.
+  # A failed write must not truncate the comparison baseline or report healthy.
+  if SAMPLE_TMP=$(mktemp "${STATE_FILE}.XXXXXX"); then
+    if cat > "$SAMPLE_TMP" <<STATE
 PREV_SESSION="$SESSION_ID"
 PREV_DEPOSITS="$DEPOSITS"
 PREV_DEATHS="$DEATHS"
@@ -363,6 +366,18 @@ PREV_ITEMS="$ITEMS_NOW"
 PREV_DEATHS_BY_BOT="${DEATHS_BY_BOT:-}"
 PREV_TS="$(date +%s)"
 STATE
+    then
+      if ! mv -fT -- "$SAMPLE_TMP" "$STATE_FILE"; then
+        ALERTS+=("session_sample_write_failed")
+        rm -f -- "$SAMPLE_TMP"
+      fi
+    else
+      ALERTS+=("session_sample_write_failed")
+      rm -f -- "$SAMPLE_TMP"
+    fi
+  else
+    ALERTS+=("session_sample_write_failed")
+  fi
 fi
 
 # ── Verdict ────────────────────────────────────────────────────────────────
