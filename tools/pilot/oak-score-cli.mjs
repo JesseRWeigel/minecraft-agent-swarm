@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { scoreOakTask } from "./oak-task.mjs";
 import { verifyOakFixtureSample } from "./oak-fixture.mjs";
+import { parseAdvancementJson } from "./advancement-receipt.mjs";
 try {
   if (process.argv.length > 3) throw new Error("args");
   const root = process.argv[2] ?? process.cwd();
@@ -18,7 +19,8 @@ try {
         n += got;
         if (n > 65536) throw new Error("size");
       }
-      const x = JSON.parse(b.subarray(0, n).toString("utf8"));
+      // Reject conflicting decoded keys and invalid UTF-8 before scoring.
+      const x = parseAdvancementJson(new TextDecoder("utf-8", { fatal: true }).decode(b.subarray(0, n)));
       if (x.returncode !== 0 || x.error !== null) throw new Error("capture");
       return x.result;
     } finally {
