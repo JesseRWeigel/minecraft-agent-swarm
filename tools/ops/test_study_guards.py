@@ -390,6 +390,56 @@ esac
         logs = [json.loads(line) for line in ledger.read_text().splitlines()]
         self.assertEqual([item['trial'] for item in logs], ['original', 'original'])
 
+    def test_failed_transition_ledger_does_not_publish_new_mode(self):
+        ledger = self.root / 'ops/interventions.jsonl'
+        state = self.root / 'ops/state.json'
+        # An unavailable ledger must not unfreeze a trial, enable restarts
+        # after maintenance, or silently start an unaudited evaluation.
+        ledger.mkdir()
+        for mode, trial, args in [
+            ('evaluation', 'original', ('exit-evaluation',)),
+            ('maintenance', None, ('exit-maintenance',)),
+            ('live', None, ('enter-evaluation', 'new-trial')),
+            ('live', None, ('enter-maintenance', 'planned')),
+        ]:
+            with self.subTest(args=args):
+                self.state(mode, trial)
+                before = state.read_bytes()
+                result = self.run_script('ops-state.sh', *args)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(state.read_bytes(), before)
+                self.assertTrue(ledger.is_dir())
+                self.assertFalse(list((self.root / 'ops').glob('.state.*')))
+
+    def test_failed_ledger_producer_preserves_state_and_existing_ledger(self):
+        self.assertEqual(self.run_script('ops-state.sh', 'enter-evaluation', 'original').returncode, 0)
+        state = self.root / 'ops/state.json'
+        ledger = self.root / 'ops/interventions.jsonl'
+        before = state.read_bytes(), ledger.read_bytes()
+        real_jq = shutil.which('jq')
+        self.fake('jq', f"""
+if [[ "$1" == "-nc" ]]; then exit 18; fi
+exec {real_jq} "$@"
+""")
+        result = self.run_script('ops-state.sh', 'exit-evaluation')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((state.read_bytes(), ledger.read_bytes()), before)
+        self.assertFalse(list((self.root / 'ops').glob('.state.*')))
+
+    def test_failed_state_publication_reports_ledger_reconciliation(self):
+        self.assertEqual(self.run_script('ops-state.sh', 'enter-evaluation', 'original').returncode, 0)
+        state = self.root / 'ops/state.json'
+        ledger = self.root / 'ops/interventions.jsonl'
+        before = state.read_bytes()
+        self.fake('mv', 'exit 19')
+        result = self.run_script('ops-state.sh', 'exit-evaluation')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('reconcile before retrying', result.stderr)
+        self.assertEqual(state.read_bytes(), before)
+        rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+        self.assertEqual([row['trial_validity'] for row in rows], ['trial start', 'trial end'])
+        self.assertFalse(list((self.root / 'ops').glob('.state.*')))
+
     def test_competing_evaluation_starts_cannot_erase_first_trial(self):
         # Delay the first jq producer after the transition check, making a
         # second invocation overlap the check/write window predictably.

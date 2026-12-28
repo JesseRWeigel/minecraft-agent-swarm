@@ -13,16 +13,27 @@ LEDGER=ops/interventions.jsonl
 OPERATOR=${OPS_BY:-Claude (operator)}
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 source scripts/ops-mode.sh
-# Stage and validate before same-directory atomic rename. A failed jq producer
-# must leave the previous mode intact, and readers must never see a partial JSON.
-write_state() (
+# Stage and validate both generated records before publishing a transition.
+# A failed ledger append must not change the active mode (especially an exit
+# from evaluation or maintenance, which would otherwise re-enable restarts).
+# This is not a cross-file transaction: if the final rename fails after
+# appending, report that the operator must reconcile the ledger and state.
+write_transition() (
+  local proposed=$1 record=$2 temporary
   ops_mode "$STATE" >/dev/null
   temporary=$(mktemp ops/.state.XXXXXX)
   trap 'rm -f -- "$temporary"' EXIT
-  cat > "$temporary"
+  printf '%s\n' "$proposed" > "$temporary"
   ops_mode "$temporary" >/dev/null
   chmod 600 "$temporary"
-  mv -f -- "$temporary" "$STATE"
+  if ! printf '%s\n' "$record" >> "$LEDGER"; then
+    echo "Cannot append transition ledger; previous mode retained." >&2
+    exit 1
+  fi
+  if ! mv -fT -- "$temporary" "$STATE"; then
+    echo "Transition ledger appended but state publication failed; reconcile before retrying." >&2
+    exit 1
+  fi
 )
 
 # Prevent an accidental mode command from erasing an active trial, or
@@ -58,27 +69,31 @@ case "${1:-status}" in
   enter-maintenance)
     require_transition enter-maintenance
     reason="${2:-planned maintenance}"
-    jq -n --arg m maintenance --arg s "$(now)" --arg r "$reason" --arg b "${OPS_BY:-Claude (operator)}" \
-      '{mode:$m,since:$s,reason:$r,by:$b,trial:null}' | write_state
-    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg r "$reason" '{ts_utc:$ts,kind:"state",reason:("enter maintenance: "+$r),changes:["ops/state.json"],study_mode:"maintenance",by:$operator,trial_validity:null}' >> "$LEDGER"
+    proposed=$(jq -n --arg m maintenance --arg s "$(now)" --arg r "$reason" --arg b "${OPS_BY:-Claude (operator)}" \
+      '{mode:$m,since:$s,reason:$r,by:$b,trial:null}')
+    record=$(jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg r "$reason" '{ts_utc:$ts,kind:"state",reason:("enter maintenance: "+$r),changes:["ops/state.json"],study_mode:"maintenance",by:$operator,trial_validity:null}')
+    write_transition "$proposed" "$record"
     echo "maintenance entered: $reason";;
   exit-maintenance)
     require_transition exit-maintenance
-    jq -n --arg m live --arg s "$(now)" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:"live campaign (observational)",by:$b,trial:null}' | write_state
-    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" '{ts_utc:$ts,kind:"state",reason:"exit maintenance, back to live",changes:["ops/state.json"],study_mode:"live",by:$operator,trial_validity:null}' >> "$LEDGER"
+    proposed=$(jq -n --arg m live --arg s "$(now)" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:"live campaign (observational)",by:$b,trial:null}')
+    record=$(jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" '{ts_utc:$ts,kind:"state",reason:"exit maintenance, back to live",changes:["ops/state.json"],study_mode:"live",by:$operator,trial_validity:null}')
+    write_transition "$proposed" "$record"
     echo "back to live";;
   enter-evaluation)
     require_transition enter-evaluation
     trial="${2:?trial id required}"; note="${3:-controlled evaluation}"
-    jq -n --arg m evaluation --arg s "$(now)" --arg r "$note" --arg t "$trial" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:$r,by:$b,trial:$t}' | write_state
-    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg t "$trial" --arg r "$note" '{ts_utc:$ts,kind:"state",reason:("enter evaluation "+$t+": "+$r),changes:["ops/state.json"],study_mode:"evaluation",trial:$t,by:$operator,trial_validity:"trial start"}' >> "$LEDGER"
+    proposed=$(jq -n --arg m evaluation --arg s "$(now)" --arg r "$note" --arg t "$trial" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:$r,by:$b,trial:$t}')
+    record=$(jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg t "$trial" --arg r "$note" '{ts_utc:$ts,kind:"state",reason:("enter evaluation "+$t+": "+$r),changes:["ops/state.json"],study_mode:"evaluation",trial:$t,by:$operator,trial_validity:"trial start"}')
+    write_transition "$proposed" "$record"
     echo "evaluation $trial entered: code, prompts and policies are frozen";;
   exit-evaluation)
     require_transition exit-evaluation
     snapshot=$(ops_context "$STATE")
     trial=$(jq -r '.trial' <<< "$snapshot")
-    jq -n --arg m live --arg s "$(now)" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:"live campaign (observational)",by:$b,trial:null}' | write_state
-    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg t "$trial" '{ts_utc:$ts,kind:"state",reason:("exit evaluation "+$t),changes:["ops/state.json"],study_mode:"live",trial:$t,by:$operator,trial_validity:"trial end"}' >> "$LEDGER"
+    proposed=$(jq -n --arg m live --arg s "$(now)" --arg b "${OPS_BY:-Claude (operator)}" '{mode:$m,since:$s,reason:"live campaign (observational)",by:$b,trial:null}')
+    record=$(jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg t "$trial" '{ts_utc:$ts,kind:"state",reason:("exit evaluation "+$t),changes:["ops/state.json"],study_mode:"live",trial:$t,by:$operator,trial_validity:"trial end"}')
+    write_transition "$proposed" "$record"
     echo "evaluation $trial ended, back to live";;
   log)
     snapshot=$(ops_context "$STATE")
