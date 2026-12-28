@@ -9,8 +9,21 @@ source scripts/ops-mode.sh
 # Record validated mode at backup start; do not fabricate live provenance.
 mode=$(ops_mode)
 mkdir -p backups
+# Two backups must never manage the same autosave pause independently.
+# Lock the stable backup directory, not an archive that may not exist yet.
+exec 9<backups
+if ! flock -n -x 9; then
+  echo "ERROR: backup already running (could not acquire backup lock)." >&2
+  exit 1
+fi
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 out="backups/world-${ts}.tar.zst"
+# A previous backup can have the same timestamp; do not pause the server
+# or overwrite its archive or checksum when the destination is occupied.
+if [[ -e "$out" || -L "$out" || -e "${out}.sha256" || -L "${out}.sha256" ]]; then
+  echo "ERROR: backup destination already exists: $out" >&2
+  exit 1
+fi
 label="${1:-scheduled}"
 rcon() { node scripts/rcon.mjs "$@"; }
 echo "[backup] $ts label=$label"
