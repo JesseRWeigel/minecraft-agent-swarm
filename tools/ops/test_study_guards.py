@@ -283,6 +283,33 @@ esac
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('DELTA_ACTIONS=0 DELTA_DEPOSITS=0 DELTA_DEATHS=0', result.stdout)
 
+    def test_health_reports_failed_previous_sample_replacement(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 800;;
+  *etime*) echo 00:13:20;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB 0 0 localhost:40000 localhost:25565 users:(node,pid=1)"; done')
+        self.env['TMPDIR'] = str(self.root)
+        sessions = self.root / 'logs/sessions'
+        sessions.mkdir(parents=True)
+        (sessions / 'test.json').write_text('{"perBot":{}}')
+        first = self.run_script('swarm-health.sh')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        state = self.root / 'swarm-health-prev.txt'
+        before = state.read_bytes()
+        self.fake('mv', 'exit 1')
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('ALERTS=session_sample_write_failed', result.stdout)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(list(self.root.glob('swarm-health-prev.txt.*')), [])
+
     def test_failed_state_write_preserves_previous_mode(self):
         before = (self.root / 'ops/state.json').read_bytes()
         self.fake('jq', 'exit 9')
