@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { sampleOakTask, scoreOakTask, OAK_QUERIES } from "./oak-task.mjs";
 const prefix = "PilotProbe has the following entity data: ";
 function adapter({ inventory = "[]", log = true, air = false, override = {} } = {}) {
@@ -240,4 +245,33 @@ test("during-action sample is retained but cannot substitute for a terminal samp
  assert.equal(during.targetBlock,"minecraft:oak_log");
  assert.deepEqual(during.inventory,[]);
  assert.equal(scoreOakTask({...p,terminal:during}).status,"invalid");
+});
+
+test("offline scoring CLI refuses ambiguous or malformed observer captures", async () => {
+  const trialId = "collect-oak-log-v1", actionId = "collect-01";
+  const before = await sampleOakTask({ rcon: adapter(), phase: "before", trialId, actionId });
+  const terminal = await sampleOakTask({
+    rcon: adapter({ inventory: '[{Slot: 0b, count: 1, id: "minecraft:oak_log"}]', log: false, air: true }),
+    phase: "terminal", trialId, actionId,
+  });
+  const root = mkdtempSync(join(tmpdir(), "oak-score-test-"));
+  const command = fileURLToPath(new URL("./oak-score-cli.mjs", import.meta.url));
+  const wrap = (result) => JSON.stringify({ returncode: 0, error: null, result });
+  const run = (body) => {
+    writeFileSync(join(root, "observer-terminal.json"), body);
+    return spawnSync(process.execPath, [command, root], { encoding: "utf8", timeout: 3000 });
+  };
+  try {
+    writeFileSync(join(root, "observer-before.json"), wrap(before));
+    const normal = run(wrap(terminal));
+    assert.equal(normal.status, 0, normal.stderr);
+    assert.equal(JSON.parse(normal.stdout).endpoint.acquired, true);
+    const duplicate = wrap(terminal).replace('"returncode":0', '"returncode":1,"returncode":0');
+    const malformed = Buffer.concat([Buffer.from(wrap(terminal).slice(0, -1) + ',"note":"'), Buffer.from([255]), Buffer.from('"}')]);
+    const rejected = [duplicate, malformed].map(run);
+    assert.deepEqual(rejected.map((r) => r.status), [1, 1], rejected.map((r) => r.stdout).join("\n"));
+    assert.ok(rejected.every((r) => r.stdout === ""));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

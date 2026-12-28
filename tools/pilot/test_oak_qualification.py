@@ -23,6 +23,8 @@ class OakQualificationTests(unittest.TestCase):
     if item['type']=='file':self.assertEqual(hashlib.sha256((root/relative).read_bytes()).hexdigest(),item['sha256'])
     else:self.assertEqual(os.readlink(root/relative),item['target'])
    self.assertIn('observer-code/host-network-namespace',m['generated'])
+   parser='observer-code/advancement-receipt.mjs'
+   self.assertEqual(hashlib.sha256((root/parser).read_bytes()).hexdigest(),m['files'][parser])
 
  def test_fixture_rejects_incomplete_or_mismatched_setup(self):
   from tools.pilot.oak_worker import fixture_valid
