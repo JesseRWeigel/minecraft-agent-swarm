@@ -60,6 +60,8 @@ Use `BOT_COMMAND_WHITELIST` to permit specific Minecraft usernames to give in-ga
 
 ## Generated skill lifecycle
 
+The optional `npm run download-skills` command imports trusted Voyager JavaScript from a fixed upstream commit, verifies the listed Git blob identity against each downloaded file, and refuses to replace differing local skills. Run it only with the swarm stopped, review newly imported code before execution, and update the upstream pin deliberately after reviewing changes. Existing modified skills are not restored automatically.
+
 Generated JavaScript is disabled by default. Generation and refinement both create quarantined candidates. They do not replace existing code or create `.bak` copies. Authored TypeScript and Voyager skills are on a different, trusted path. Enable this only on Linux x64 after the required Bubblewrap qualification. Approved candidates run separately with no network or inherited environment, a minimal read-only filesystem, and syscall and resource limits; their game capabilities are bounded.
 
 ```bash
