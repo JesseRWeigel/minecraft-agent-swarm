@@ -1,4 +1,5 @@
 """Exercise operations scripts with fake npm/RCON; no world or model access."""
+import fcntl
 import hashlib
 import json
 import os
@@ -479,6 +480,35 @@ exec {real_jq} "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / 'rcon-calls').exists())
         self.assertFalse((self.root / 'backups').exists())
+
+    def test_overlapping_backup_never_touches_autosave(self):
+        self.fake('node', 'echo invoked >> rcon-calls; exit 7')
+        backups = self.root / 'backups'
+        backups.mkdir()
+        fd = os.open(backups, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_script('backup-world.sh')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('backup already running', result.stderr)
+            self.assertFalse((self.root / 'rcon-calls').exists())
+            self.assertEqual(list(backups.iterdir()), [])
+        finally:
+            os.close(fd)
+
+    def test_existing_backup_timestamp_never_touches_autosave_or_archive(self):
+        self.fake('node', 'echo invoked >> rcon-calls; exit 7')
+        self.fake('date', 'echo 20260101T000000Z')
+        backups = self.root / 'backups'
+        backups.mkdir()
+        archive = backups / 'world-20260101T000000Z.tar.zst'
+        archive.write_bytes(b'previous backup')
+        result = self.run_script('backup-world.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('backup destination already exists', result.stderr)
+        self.assertFalse((self.root / 'rcon-calls').exists())
+        self.assertEqual(archive.read_bytes(), b'previous backup')
+        self.assertEqual(list(backups.iterdir()), [archive])
 
     def test_failed_archive_validation_never_logs_a_successful_backup(self):
         self.fake('node', 'exit 0')
