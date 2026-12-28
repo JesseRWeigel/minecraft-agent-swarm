@@ -72,8 +72,12 @@ atomic rename. An active evaluation must be ended explicitly with
 `exit-evaluation` before changing modes or starting another trial. Exit commands
 require the matching active mode; rejected transitions leave both state and
 ledger untouched. The state CLI serializes transitions and context-dependent ledger writes using
-an exclusive lock on the operations directory. This does not lock direct file
-edits or other scripts, nor make state and ledger writes transactional. An unreadable,
+an exclusive lock on the operations directory. A transition generates both records,
+stages and validates the proposed state, and appends the ledger entry before
+publishing the state. A failed ledger write retains the prior mode. This does
+not lock direct file edits or other scripts, nor make the two files transactional.
+If state publication fails after a successful append, the CLI reports the mismatch;
+inspect and reconcile the state and ledger before retrying. An unreadable,
 missing or unrecognized mode blocks the supervisor and produces
 `OPS_MODE=invalid` / `ALERTS=ops_state_invalid` in the health check.
 The supervisor checks mode again immediately before each launch, including
