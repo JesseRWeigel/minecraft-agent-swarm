@@ -540,6 +540,10 @@ exec {real_jq} "$@"
         self.assertEqual(int(fields[2]), archive.stat().st_size)
         self.assertEqual(fields[3], hashlib.sha256(archive.read_bytes()).hexdigest())
         self.assertEqual(fields[-1], 'fixture/evaluation')
+        self.assertEqual((archive.parent / (archive.name + '.sha256')).read_text(),
+                         f'{fields[3]}  {archive.name}\n')
+        self.assertEqual(sorted(path.name for path in archive.parent.iterdir()),
+                         sorted(['MANIFEST.tsv', archive.name, archive.name + '.sha256']))
         contents = subprocess.run(['tar', '--zstd', '-tf', str(archive)],
                                   capture_output=True, text=True, check=True).stdout
         self.assertNotIn('session.lock', contents)
@@ -587,14 +591,49 @@ exec {real_jq} "$@"
         self.assertEqual(archive.read_bytes(), b'previous backup')
         self.assertEqual(list(backups.iterdir()), [archive])
 
-    def test_failed_archive_validation_never_logs_a_successful_backup(self):
-        self.fake('node', 'exit 0')
+    def test_failed_archive_validation_never_publishes_or_logs_a_backup(self):
+        self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
         self.fake('sleep', 'exit 0')
         self.fake('tar', 'echo fixture')
         self.fake('zstd', 'if [[ "$1" == "-t" ]]; then exit 9; fi; while [[ "$1" != "-o" ]]; do shift; done; shift; cat > "$1"')
         result = self.run_script('backup-world.sh')
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root / 'backups/MANIFEST.tsv').exists())
+        self.assertEqual(list((self.root / 'backups').iterdir()), [])
+        self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
+        self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
+
+    @unittest.skipUnless(shutil.which('zstd'), 'requires zstd')
+    def test_failed_tar_cannot_publish_a_plausibly_valid_compressed_archive(self):
+        self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
+        self.fake('sleep', 'exit 0')
+        # zstd successfully finishes its stream even though tar returned an
+        # error. The pipeline must not publish that incomplete archive.
+        self.fake('tar', 'echo partial; exit 7')
+        result = self.run_script('backup-world.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list((self.root / 'backups').iterdir()), [])
+        self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
+        self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
+
+    def test_late_backup_destination_collision_does_not_overwrite_existing_file(self):
+        self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
+        self.fake('sleep', 'exit 0')
+        self.fake('date', 'echo 20260101T000000Z')
+        self.fake('tar', 'echo fixture')
+        self.fake('zstd', """
+if [[ "$1" == "-t" ]]; then
+  # Emulate another program publishing a backup after our preflight.
+  printf 'existing backup' > backups/world-20260101T000000Z.tar.zst
+  exit 0
+fi
+while [[ "$1" != "-o" ]]; do shift; done; shift; cat > "$1"
+""")
+        result = self.run_script('backup-world.sh')
+        self.assertNotEqual(result.returncode, 0)
+        backups = self.root / 'backups'
+        archive = backups / 'world-20260101T000000Z.tar.zst'
+        self.assertEqual(archive.read_bytes(), b'existing backup')
+        self.assertEqual(list(backups.iterdir()), [archive])
         self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
 
     def test_failed_flush_still_restores_autosave(self):

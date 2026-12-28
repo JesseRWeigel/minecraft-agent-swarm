@@ -27,20 +27,40 @@ fi
 label="${1:-scheduled}"
 rcon() { node scripts/rcon.mjs "$@"; }
 echo "[backup] $ts label=$label"
-# Install cleanup before save-off: a later flush failure must restore autosave.
-trap 'rcon "save-on" >/dev/null || echo "ERROR: Could not restore autosave; operator must run save-on." >&2' EXIT
+# The dataset archiver and operators discover backups by their final suffix.
+# Keep incomplete bytes in a private subdirectory (which neither discovers)
+# until tar, compression, autosave restoration and verification have succeeded.
+stage=$(mktemp -d "backups/.world-backup-${ts}.XXXXXX")
+staged_archive="$stage/archive"
+staged_checksum="$stage/checksum"
+restore_autosave=0
+cleanup() {
+  if (( restore_autosave )); then
+    rcon "save-on" >/dev/null || echo "ERROR: Could not restore autosave; operator must run save-on." >&2
+  fi
+  rm -f -- "$staged_archive" "$staged_checksum" || echo "ERROR: Could not remove temporary backup files in $stage." >&2
+  rmdir -- "$stage" || echo "ERROR: Could not remove temporary backup directory $stage." >&2
+}
+# Install cleanup before save-off: a later flush or archive failure must
+# restore autosave and must not leave an apparently usable final backup.
+trap cleanup EXIT
+restore_autosave=1
 rcon "save-off" "save-all flush" >/dev/null
 sleep 2
 tar -C server --exclude='ai-world/session.lock' --exclude='*/session.lock' -cf - \
   ai-world ai-world_nether ai-world_the_end server.properties usercache.json ops.json whitelist.json \
-  | zstd -T0 -3 -q -o "$out"
+  | zstd -T0 -3 -q -o "$staged_archive"
 rcon "save-on" >/dev/null
-trap - EXIT
+restore_autosave=0
 # Standalone check: an AND-list would mask a failing verifier under set -e.
-zstd -t -q "$out"
-sha=$(sha256sum "$out" | cut -d' ' -f1)
-echo "$sha  $(basename "$out")" > "${out}.sha256"
-size=$(stat -c %s "$out")
+zstd -t -q "$staged_archive"
+sha=$(sha256sum "$staged_archive" | cut -d' ' -f1)
+echo "$sha  $(basename "$out")" > "$staged_checksum"
+size=$(stat -c %s "$staged_archive")
+# Same filesystem, atomic no-clobber publication. Even if another program
+# creates the destination after the preflight check, never overwrite it.
+ln -T -- "$staged_archive" "$out"
+ln -T -- "$staged_checksum" "${out}.sha256"
 git_head=$(git rev-parse --short HEAD 2>/dev/null || echo none)
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "$(basename "$out")" "$size" "$sha" "$git_head" "$label/$mode" >> backups/MANIFEST.tsv
 echo "[backup] ok $out ($((size/1024/1024)) MB, sha256 $sha)"
