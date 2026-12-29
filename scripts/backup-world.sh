@@ -25,6 +25,44 @@ if [[ -e "$out" || -L "$out" || -e "${out}.sha256" || -L "${out}.sha256" ]]; the
   exit 1
 fi
 label="${1:-scheduled}"
+if [[ "$label" == *$'\t'* || "$label" == *$'\n'* || "$label" == *$'\r'* ]]; then
+  echo "ERROR: Invalid backup label; tabs and line breaks are not supported." >&2
+  exit 1
+fi
+# Preflight an existing manifest before pausing the server. Recheck the opened
+# append target when publishing so a stale or interrupted write never joins
+# the previous row. The enclosing backup-directory lock serializes writers.
+manifest_record() {
+  python3 - "$@" <<'PYMANIFEST'
+import os, stat, sys
+try:
+    path = 'backups/MANIFEST.tsv'
+    append = len(sys.argv) > 1
+    try:
+        fd = os.open(path, os.O_NONBLOCK | os.O_NOFOLLOW |
+                     (os.O_RDWR | os.O_APPEND | os.O_CREAT if append else os.O_RDONLY), 0o600)
+    except FileNotFoundError:
+        if append:
+            raise
+        sys.exit(0)
+    with os.fdopen(fd, 'r+b' if append else 'rb', buffering=0) as handle:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError('manifest must be a regular file')
+        if metadata.st_size:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b'\n':
+                raise ValueError('manifest has an incomplete final record')
+        if append:
+            row = ('\t'.join(sys.argv[1:]) + '\n').encode('utf-8')
+            if handle.write(row) != len(row):
+                raise OSError('short manifest append')
+except (OSError, ValueError) as error:
+    print(f'Cannot write backup manifest: {error}; reconcile before retrying', file=sys.stderr)
+    sys.exit(1)
+PYMANIFEST
+}
+manifest_record
 rcon() { node scripts/rcon.mjs "$@"; }
 echo "[backup] $ts label=$label"
 # The dataset archiver and operators discover backups by their final suffix.
@@ -62,7 +100,10 @@ size=$(stat -c %s "$staged_archive")
 ln -T -- "$staged_archive" "$out"
 ln -T -- "$staged_checksum" "${out}.sha256"
 git_head=$(git rev-parse --short HEAD 2>/dev/null || echo none)
-printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "$(basename "$out")" "$size" "$sha" "$git_head" "$label/$mode" >> backups/MANIFEST.tsv
+if ! manifest_record "$ts" "$(basename "$out")" "$size" "$sha" "$git_head" "$label/$mode"; then
+  echo "ERROR: Verified archive published at $out but manifest append failed; reconcile before retrying." >&2
+  exit 1
+fi
 record=$(jq -nc --arg operator "${OPS_BY:-Claude (operator)}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg f "$(basename "$out")" --arg l "$label" --arg m "$mode" --arg s "$sha" \
   '{ts_utc:$ts,kind:"backup",reason:("world backup ("+$l+")"),changes:[("backups/"+$f)],sha256:$s,study_mode:$m,by:$operator,trial_validity:null}')
 if ! ops_append_ledger ops/interventions.jsonl "$record"; then

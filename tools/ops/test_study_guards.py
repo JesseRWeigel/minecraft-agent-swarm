@@ -617,9 +617,15 @@ exec {real_jq} "$@"
             (folder / 'session.lock').write_text('lock')
         for name in ['server.properties', 'usercache.json', 'ops.json', 'whitelist.json']:
             (server / name).write_text('fixture')
+        (self.root / 'backups').mkdir()
+        manifest = self.root / 'backups/MANIFEST.tsv'
+        previous = 'earlier\tarchive\t123\thash\tcommit\tlabel/live\n'
+        manifest.write_text(previous)
         result = self.run_script('backup-world.sh', 'fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
-        fields = (self.root / 'backups/MANIFEST.tsv').read_text().strip().split(chr(9))
+        self.assertTrue(manifest.read_text().startswith(previous))
+        fields = manifest.read_text().splitlines()[1].split(chr(9))
+        self.assertEqual(len(fields), 6)
         archive = self.root / 'backups' / fields[1]
         self.assertEqual(int(fields[2]), archive.stat().st_size)
         self.assertEqual(fields[3], hashlib.sha256(archive.read_bytes()).hexdigest())
@@ -660,6 +666,50 @@ exec {real_jq} "$@"
         archives = list((self.root / 'backups').glob('world-*.tar.zst'))
         self.assertEqual(len(archives), 1)
         subprocess.run(['zstd', '-tq', str(archives[0])], check=True)
+
+    def test_invalid_backup_label_does_not_corrupt_manifest_or_pause_autosave(self):
+        self.fake('node', 'echo invoked >> rcon-calls; exit 7')
+        for label in ['multiple\tcolumns', 'multiple\nrows', 'carriage\rreturn']:
+            with self.subTest(label=label):
+                result = self.run_script('backup-world.sh', label)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Invalid backup label', result.stderr)
+                self.assertFalse((self.root / 'rcon-calls').exists())
+
+    def test_incomplete_backup_manifest_refused_before_autosave_pause(self):
+        self.fake('node', 'echo invoked >> rcon-calls; exit 7')
+        backups = self.root / 'backups'
+        backups.mkdir()
+        manifest = backups / 'MANIFEST.tsv'
+        manifest.write_bytes(b'partial record')
+        result = self.run_script('backup-world.sh', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('incomplete final record', result.stderr)
+        self.assertFalse((self.root / 'rcon-calls').exists())
+        self.assertEqual(manifest.read_bytes(), b'partial record')
+
+    def test_backup_manifest_late_interruption_preserves_verified_archive(self):
+        self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
+        self.fake('sleep', 'exit 0')
+        self.fake('tar', 'echo fixture')
+        self.fake('zstd', """
+if [[ "$1" == "-t" ]]; then
+  printf 'partial record' > backups/MANIFEST.tsv
+  exit 0
+fi
+while [[ "$1" != "-o" ]]; do shift; done; shift; cat > "$1"
+""")
+        result = self.run_script('backup-world.sh', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Verified archive published', result.stderr)
+        self.assertIn('manifest append failed', result.stderr)
+        self.assertNotIn('[backup] ok', result.stdout)
+        self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
+        self.assertEqual((self.root / 'backups/MANIFEST.tsv').read_bytes(), b'partial record')
+        archives = list((self.root / 'backups').glob('world-*.tar.zst'))
+        self.assertEqual(len(archives), 1)
+        self.assertTrue((archives[0].parent / (archives[0].name + '.sha256')).exists())
+        self.assertFalse((self.root / 'ops/interventions.jsonl').exists())
 
     def test_invalid_backup_mode_fails_before_rcon_or_backup_creation(self):
         (self.root / 'ops/state.json').write_text('{')
