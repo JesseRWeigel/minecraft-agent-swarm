@@ -114,6 +114,8 @@ class ManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             entries = []
+            payload_hash = digest(b'{"n":0}\n')
+            payload_path = f"files/payloads/{payload_hash[:2]}/{payload_hash}.json"
             fixtures = (
                 ("files/events/run.jsonl", json.dumps({
                     "schemaVersion": 1, "eventId": "one", "runId": "run-a",
@@ -122,7 +124,7 @@ class ManifestTests(unittest.TestCase):
                     "sequence": 1, "monotonicMs": 1,
                     "payloadRef": "sha256:" + digest(b'{"n":0}\n'),
                 }).encode() + b"\n", "event_jsonl"),
-                ("files/payloads/0.json", b'{"n":0}\n', "event_payload"),
+                (payload_path, b'{"n":0}\n', "event_payload"),
                 ("audit/findings.jsonl", b"", "export_audit"),
             )
             for relpath, data, kind in fixtures:
@@ -130,6 +132,8 @@ class ManifestTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
                 entry = self.file_entry(relpath, data, kind)
+                if kind == "event_payload":
+                    entry["source_relpath"] = relpath.removeprefix("files/")
                 if kind in ("event_jsonl", "export_audit"):
                     entry["complete_line_cutoff"] = len(data)
                 entries.append(entry)
@@ -139,7 +143,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(reader.schema_version, 2)
             self.assertEqual([entry["archive_relpath"] for entry in reader.iter_files()], [
                 "files/events/run.jsonl",
-                "files/payloads/0.json",
+                payload_path,
                 "audit/findings.jsonl",
             ])
             self.assertEqual(verify_manifest(path), {

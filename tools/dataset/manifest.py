@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing
 import datetime as dt
 import hashlib
 import json
@@ -519,33 +519,92 @@ def scan_events(event_file: Path, run_id: str, finding, accepted) -> tuple[int, 
     return event_count, complete_line_cutoff, (after.st_size, after.st_mtime_ns, after.st_ino, digest.hexdigest())
 
 
-def _event_counts(path: Path, entry: dict, run_id: str) -> dict[str, int]:
+def _event_counts(path: Path, entry: dict, run_id: str, db: sqlite3.Connection) -> dict[str, int]:
     # Keep distinct identifiers on disk, not in memory. Count accepted physical
     # rows (including duplicate event IDs) exactly as the exporter does.
-    with tempfile.TemporaryDirectory(prefix="manifest-events-") as temporary:
-        with closing(sqlite3.connect(Path(temporary) / "counts.sqlite")) as db:
-            db.execute("CREATE TABLE episodes(id TEXT PRIMARY KEY)")
-            db.execute("CREATE TABLE payloads(id TEXT PRIMARY KEY)")
+    def accepted(event, _offset):
+        db.execute("INSERT OR IGNORE INTO episodes VALUES (?)", (event["episodeId"],))
+        ref = event.get("payloadRef")
+        if isinstance(ref, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", ref):
+            db.execute("INSERT OR IGNORE INTO referenced_payloads VALUES (?)", (ref[7:],))
 
-            def accepted(event, _offset):
-                db.execute("INSERT OR IGNORE INTO episodes VALUES (?)", (event["episodeId"],))
-                ref = event.get("payloadRef")
-                if isinstance(ref, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", ref):
-                    db.execute("INSERT OR IGNORE INTO payloads VALUES (?)", (ref,))
-
-            count, cutoff, state = scan_events(path, run_id, lambda *_args, **_detail: None, accepted)
-            if state[0] != entry["captured_bytes"] or state[3] != entry["sha256"]:
-                raise ManifestError("event stream hash or size mismatch")
-            if cutoff != entry["complete_line_cutoff"]:
-                raise ManifestError("event stream cutoff does not match captured complete lines")
-            return {
-                "events": count,
-                "episodes": db.execute("SELECT count(*) FROM episodes").fetchone()[0],
-                "referenced_payloads": db.execute("SELECT count(*) FROM payloads").fetchone()[0],
-            }
+    count, cutoff, state = scan_events(path, run_id, lambda *_args, **_detail: None, accepted)
+    if state[0] != entry["captured_bytes"] or state[3] != entry["sha256"]:
+        raise ManifestError("event stream hash or size mismatch")
+    if cutoff != entry["complete_line_cutoff"]:
+        raise ManifestError("event stream cutoff does not match captured complete lines")
+    return {
+        "events": count,
+        "episodes": db.execute("SELECT count(*) FROM episodes").fetchone()[0],
+        "referenced_payloads": db.execute("SELECT count(*) FROM referenced_payloads").fetchone()[0],
+    }
 
 
-def _audit_counts(path: Path, entry: dict) -> dict[str, int]:
+def _payload_source_path(expected: str) -> str:
+    return f"payloads/{expected[:2]}/{expected}.json"
+
+
+def _track_copied_payload(db: sqlite3.Connection, entry: dict) -> None:
+    actual = entry["sha256"]
+    expected = entry.get("expected_sha256", actual)
+    source = _payload_source_path(expected)
+    if entry["source_relpath"] != source or entry["archive_relpath"] != f"files/{source}":
+        raise ManifestError("copied payload path does not match its content-addressed identity")
+    if "expected_sha256" in entry and actual == expected:
+        raise ManifestError("copied payload marks a matching hash as corrupt")
+    try:
+        db.execute("INSERT INTO copied_payloads VALUES (?, ?, ?)", (expected, actual, source))
+    except sqlite3.IntegrityError as error:
+        raise ManifestError("duplicate copied payload identity") from error
+
+
+def _track_payload_finding(db: sqlite3.Connection, kind: str, detail: dict) -> None:
+    if kind not in {"missing_payload", "corrupt_payload"}:
+        return
+    reference = detail.get("reference")
+    if not isinstance(reference, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", reference):
+        raise ManifestError(f"invalid {kind} payload audit reference")
+    expected = reference[7:]
+    try:
+        if kind == "missing_payload":
+            db.execute("INSERT INTO missing_payloads VALUES (?)", (expected,))
+        else:
+            actual = _hash(detail.get("actual_sha256"), "corrupt payload audit")
+            source = _payload_source_path(expected)
+            if actual == expected or detail.get("source_relpath") != source:
+                raise ManifestError("invalid corrupt payload audit identity")
+            db.execute("INSERT INTO corrupt_payloads VALUES (?, ?, ?)", (expected, actual, source))
+    except sqlite3.IntegrityError as error:
+        raise ManifestError(f"duplicate {kind} audit reference") from error
+
+
+def _verify_payload_references(db: sqlite3.Connection) -> None:
+    # The referenced hashes must partition disjointly into copied and missing
+    # identities. Matching counts alone do not prevent a substituted blob or a
+    # relabelled missing finding, even when all artifact hashes are consistent.
+    checks = (
+        ("SELECT expected FROM copied_payloads INTERSECT SELECT expected FROM missing_payloads",
+         "payload is both copied and reported missing"),
+        ("SELECT expected FROM referenced_payloads EXCEPT SELECT expected FROM copied_payloads "
+         "EXCEPT SELECT expected FROM missing_payloads",
+         "referenced payload is neither copied nor reported missing"),
+        ("SELECT expected FROM copied_payloads EXCEPT SELECT expected FROM referenced_payloads",
+         "copied payload is not referenced by the event stream"),
+        ("SELECT expected FROM missing_payloads EXCEPT SELECT expected FROM referenced_payloads",
+         "missing payload was not referenced by the event stream"),
+        ("SELECT expected, actual, source FROM copied_payloads WHERE expected != actual "
+         "EXCEPT SELECT expected, actual, source FROM corrupt_payloads",
+         "corrupt copied payload does not match its audit finding"),
+        ("SELECT expected, actual, source FROM corrupt_payloads "
+         "EXCEPT SELECT expected, actual, source FROM copied_payloads WHERE expected != actual",
+         "corrupt payload audit does not match the copied bytes"),
+    )
+    for query, message in checks:
+        if db.execute(query).fetchone() is not None:
+            raise ManifestError(message)
+
+
+def _audit_counts(path: Path, entry: dict, db: sqlite3.Connection) -> dict[str, int]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     digest = hashlib.sha256()
     size = 0
@@ -574,6 +633,7 @@ def _audit_counts(path: Path, entry: dict) -> dict[str, int]:
             kind = record.get("kind")
             if not isinstance(kind, str) or not kind or not isinstance(record.get("detail"), dict):
                 raise ManifestError("invalid audit record schema")
+            _track_payload_finding(db, kind, record["detail"])
             previous_id = finding_id
             counts[kind] += 1
         after = os.fstat(handle.fileno())
@@ -590,37 +650,55 @@ def _audit_counts(path: Path, entry: dict) -> dict[str, int]:
 
 def verify_manifest(manifest_path: Path | str) -> dict:
     reader = ManifestReader(manifest_path)
-    files = 0
-    captured = 0
-    source_kinds: Counter[str] = Counter()
-    observed_audit_counts = None
-    observed_event_counts = None
-    for entry in reader.iter_files():
-        target = safe_archive_file(reader.root, entry["archive_relpath"])
-        _verify_file(target, entry)
-        source_kinds[entry["source_kind"]] += 1
-        if reader.schema_version == 2 and entry["source_kind"] == "event_jsonl":
-            observed_event_counts = _event_counts(target, entry, reader.document["run_id"])
-        if reader.schema_version == 2 and entry["source_kind"] == "export_audit":
-            observed_audit_counts = _audit_counts(target, entry)
-        files += 1
-        captured += entry["captured_bytes"]
-    if reader.schema_version == 2:
-        totals = reader.document["totals"]
-        expected_kinds = {
-            "event_jsonl": 1,
-            "event_payload": totals["copied_payloads"],
-            "export_audit": 1,
-        }
-        if dict(source_kinds) != {key: value for key, value in expected_kinds.items() if value}:
-            raise ManifestError("version-2 source kinds do not reconcile with totals")
-        if observed_audit_counts != reader.document["audit"]["by_kind"]:
-            raise ManifestError("audit records do not reconcile with the root summary")
-        missing_payloads = observed_audit_counts.get("missing_payload", 0)
-        if totals["referenced_payloads"] != totals["copied_payloads"] + missing_payloads:
-            raise ManifestError("payload reference totals do not reconcile with audit records")
-        if observed_event_counts != {key: totals[key] for key in ("events", "episodes", "referenced_payloads")}:
-            raise ManifestError("event stream totals do not reconcile with the root summary")
+    with ExitStack() as resources:
+        db = None
+        if reader.schema_version == 2:
+            temporary = resources.enter_context(tempfile.TemporaryDirectory(prefix="manifest-payloads-"))
+            db = resources.enter_context(closing(sqlite3.connect(Path(temporary) / "identities.sqlite")))
+            db.executescript("""
+                PRAGMA temp_store=FILE;
+                PRAGMA cache_size=-2048;
+                PRAGMA temp.cache_size=-2048;
+                CREATE TABLE episodes(id TEXT PRIMARY KEY);
+                CREATE TABLE referenced_payloads(expected TEXT PRIMARY KEY);
+                CREATE TABLE copied_payloads(expected TEXT PRIMARY KEY, actual TEXT, source TEXT);
+                CREATE TABLE missing_payloads(expected TEXT PRIMARY KEY);
+                CREATE TABLE corrupt_payloads(expected TEXT PRIMARY KEY, actual TEXT, source TEXT);
+            """)
+        files = 0
+        captured = 0
+        source_kinds: Counter[str] = Counter()
+        observed_audit_counts = None
+        observed_event_counts = None
+        for entry in reader.iter_files():
+            target = safe_archive_file(reader.root, entry["archive_relpath"])
+            _verify_file(target, entry)
+            source_kinds[entry["source_kind"]] += 1
+            if reader.schema_version == 2 and entry["source_kind"] == "event_jsonl":
+                observed_event_counts = _event_counts(target, entry, reader.document["run_id"], db)
+            if reader.schema_version == 2 and entry["source_kind"] == "export_audit":
+                observed_audit_counts = _audit_counts(target, entry, db)
+            if reader.schema_version == 2 and entry["source_kind"] == "event_payload":
+                _track_copied_payload(db, entry)
+            files += 1
+            captured += entry["captured_bytes"]
+        if reader.schema_version == 2:
+            totals = reader.document["totals"]
+            expected_kinds = {
+                "event_jsonl": 1,
+                "event_payload": totals["copied_payloads"],
+                "export_audit": 1,
+            }
+            if dict(source_kinds) != {key: value for key, value in expected_kinds.items() if value}:
+                raise ManifestError("version-2 source kinds do not reconcile with totals")
+            if observed_audit_counts != reader.document["audit"]["by_kind"]:
+                raise ManifestError("audit records do not reconcile with the root summary")
+            missing_payloads = observed_audit_counts.get("missing_payload", 0)
+            if totals["referenced_payloads"] != totals["copied_payloads"] + missing_payloads:
+                raise ManifestError("payload reference totals do not reconcile with audit records")
+            if observed_event_counts != {key: totals[key] for key in ("events", "episodes", "referenced_payloads")}:
+                raise ManifestError("event stream totals do not reconcile with the root summary")
+            _verify_payload_references(db)
     _, final_manifest_hash = _read_document(reader.path)
     if final_manifest_hash != reader.manifest_sha256:
         raise ManifestError("manifest changed while verifying")

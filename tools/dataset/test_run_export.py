@@ -183,6 +183,131 @@ class RunExportTests(unittest.TestCase):
                 return
         self.fail("audit shard not found")
 
+    def rewrite_export(self, manifest_path, transform):
+        """Update shard and root hashes too; verification must check semantics."""
+        doc = json.loads(manifest_path.read_text())
+        for shard in doc["shards"]:
+            shard_path = manifest_path.parent / shard["archive_relpath"]
+            entries = [json.loads(line) for line in shard_path.read_text().splitlines()]
+            for entry in entries:
+                transform(entry, manifest_path.parent)
+            encoded = b"".join(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                               for entry in entries)
+            shard_path.write_bytes(encoded)
+            shard.update(sha256=hashlib.sha256(encoded).hexdigest(), bytes=len(encoded),
+                         captured_bytes=sum(entry["captured_bytes"] for entry in entries))
+        doc["totals"]["captured_bytes"] = sum(shard["captured_bytes"] for shard in doc["shards"])
+        manifest_path.write_text(json.dumps(doc))
+
+    def verify_cli(self, path, expected_rc):
+        command = [sys.executable, str(Path(run_export.__file__).resolve()), "verify",
+                   "--manifest", str(path)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+        if expected_rc:
+            self.assertIn("payload", result.stderr)
+        return result
+
+    @staticmethod
+    def replace_entry_bytes(entry, root, data):
+        (root / entry["archive_relpath"]).write_bytes(data)
+        entry.update(sha256=hashlib.sha256(data).hexdigest(),
+                     captured_bytes=len(data), source_size_at_open=len(data))
+        if entry["complete_line_cutoff"] is not None:
+            entry["complete_line_cutoff"] = len(data)
+
+    def test_cli_rejects_substituted_payload_even_with_consistent_hashes_and_counts(self):
+        self.add_event("observation", event_id="one", payload={"actual": True})
+        original = self.write_events()
+        self.export()
+        path = self.base / "export" / "manifest.json"
+        self.verify_cli(path, 0)
+
+        def substitute(entry, root):
+            if entry["source_kind"] != "event_payload":
+                return
+            replacement = b'{"other":true}\n'
+            digest = hashlib.sha256(replacement).hexdigest()
+            source = f"payloads/{digest[:2]}/{digest}.json"
+            entry.update(source_relpath=source, archive_relpath=f"files/{source}")
+            (root / entry["archive_relpath"]).parent.mkdir(parents=True, exist_ok=True)
+            self.replace_entry_bytes(entry, root, replacement)
+
+        self.rewrite_export(path, substitute)
+        self.verify_cli(path, 2)
+        self.assertEqual(self.event_file.read_bytes(), original)
+
+    def test_cli_rejects_missing_payload_audit_that_names_another_hash(self):
+        self.add_event("observation", event_id="one")
+        self.events[-1]["payloadRef"] = "sha256:" + "a" * 64
+        original = self.write_events()
+        self.export()
+        path = self.base / "export" / "manifest.json"
+        self.verify_cli(path, 0)
+
+        def relabel(entry, root):
+            if entry["source_kind"] != "export_audit":
+                return
+            records = [json.loads(line) for line in (root / entry["archive_relpath"]).read_text().splitlines()]
+            for record in records:
+                if record["kind"] == "missing_payload":
+                    record["detail"]["reference"] = "sha256:" + "b" * 64
+            data = b"".join(json.dumps(record).encode() + b"\n" for record in records)
+            self.replace_entry_bytes(entry, root, data)
+
+        self.rewrite_export(path, relabel)
+        self.verify_cli(path, 2)
+        self.assertEqual(self.event_file.read_bytes(), original)
+
+    def test_cli_rejects_missing_audit_that_double_counts_a_copied_payload(self):
+        copied = self.add_event("observation", event_id="one", payload={"copied": True})
+        self.add_event("observation", event_id="two", payload={"unused": True})
+        self.events[-1]["payloadRef"] = "sha256:" + "a" * 64
+        self.write_events()
+        self.export()
+        path = self.base / "export" / "manifest.json"
+        self.verify_cli(path, 0)
+
+        def relabel(entry, root):
+            if entry["source_kind"] != "export_audit":
+                return
+            records = [json.loads(line) for line in (root / entry["archive_relpath"]).read_text().splitlines()]
+            for record in records:
+                if record["kind"] == "missing_payload":
+                    record["detail"]["reference"] = copied
+            self.replace_entry_bytes(entry, root,
+                                     b"".join(json.dumps(record).encode() + b"\n" for record in records))
+
+        self.rewrite_export(path, relabel)
+        self.verify_cli(path, 2)
+        command = [sys.executable, str(Path(run_export.__file__).resolve()), "report",
+                   "--manifest", str(path)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("payload is both copied and reported missing", result.stderr)
+
+    def test_cli_rejects_corrupt_payload_audit_with_wrong_observed_hash(self):
+        ref = self.add_event("observation", event_id="one", payload={"expected": True})
+        digest = ref[7:]
+        target = self.payload_root / digest[:2] / f"{digest}.json"
+        target.write_bytes(b'{"corrupted":true}\n')
+        original = self.write_events()
+        result = self.export()
+        self.assertEqual(result["audit"]["by_kind"], {"corrupt_payload": 1})
+        path = self.base / "export" / "manifest.json"
+        self.verify_cli(path, 0)
+
+        def relabel(entry, root):
+            if entry["source_kind"] != "export_audit":
+                return
+            record = json.loads((root / entry["archive_relpath"]).read_text())
+            record["detail"]["actual_sha256"] = "c" * 64
+            self.replace_entry_bytes(entry, root, json.dumps(record).encode() + b"\n")
+
+        self.rewrite_export(path, relabel)
+        self.verify_cli(path, 2)
+        self.assertEqual(self.event_file.read_bytes(), original)
+
     def test_audits_missing_corrupt_unavailable_and_outside_run_references(self):
         missing = "sha256:" + "a" * 64
         outside, _ = self.payload({"outside": True})
