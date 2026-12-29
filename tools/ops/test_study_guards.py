@@ -467,6 +467,34 @@ esac
                 self.assertTrue(ledger.is_dir())
                 self.assertFalse(list((self.root / 'ops').glob('.state.*')))
 
+    def test_ledger_rejects_incomplete_tail_and_symlinks(self):
+        ledger = self.root / 'ops/interventions.jsonl'
+        state = self.root / 'ops/state.json'
+        self.state('evaluation', 'original')
+        before = state.read_bytes()
+        target = self.root / 'unrelated.txt'
+        target.write_bytes(b'{}\n')
+        for kind in ['partial', 'symlink', 'fifo']:
+            with self.subTest(kind=kind):
+                self.state('evaluation', 'original')
+                ledger.unlink(missing_ok=True)
+                if kind == 'partial':
+                    ledger.write_bytes(b'{"incomplete":')
+                elif kind == 'symlink':
+                    ledger.symlink_to(target)
+                else:
+                    os.mkfifo(ledger)
+                existing = ledger.read_bytes() if kind != 'fifo' else None
+                for args in [('exit-evaluation',), ('log', 'infra', 'fixture')]:
+                    result = self.run_script('ops-state.sh', *args)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(state.read_bytes(), before)
+                    if kind != 'fifo':
+                        self.assertEqual(ledger.read_bytes(), existing)
+                    else:
+                        self.assertTrue(ledger.is_fifo())
+                self.assertEqual(target.read_bytes(), b'{}\n')
+
     def test_failed_ledger_producer_preserves_state_and_existing_ledger(self):
         self.assertEqual(self.run_script('ops-state.sh', 'enter-evaluation', 'original').returncode, 0)
         state = self.root / 'ops/state.json'
@@ -609,6 +637,29 @@ exec {real_jq} "$@"
         self.assertEqual(ledger['study_mode'], 'evaluation')
         self.assertEqual(ledger['sha256'], fields[3])
         self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
+
+    @unittest.skipUnless(shutil.which('zstd'), 'requires zstd for archive verification')
+    def test_backup_with_incomplete_ledger_preserves_archive_and_reports_failure(self):
+        self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
+        self.fake('sleep', 'exit 0')
+        server = self.root / 'server'
+        for dimension in ['ai-world', 'ai-world_nether', 'ai-world_the_end']:
+            folder = server / dimension
+            folder.mkdir(parents=True)
+            (folder / 'level.dat').write_text(dimension)
+        for name in ['server.properties', 'usercache.json', 'ops.json', 'whitelist.json']:
+            (server / name).write_text('fixture')
+        ledger = self.root / 'ops/interventions.jsonl'
+        ledger.write_bytes(b'{"incomplete":')
+        result = self.run_script('backup-world.sh', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Verified archive published', result.stderr)
+        self.assertNotIn('[backup] ok', result.stdout)
+        self.assertEqual(ledger.read_bytes(), b'{"incomplete":')
+        self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
+        archives = list((self.root / 'backups').glob('world-*.tar.zst'))
+        self.assertEqual(len(archives), 1)
+        subprocess.run(['zstd', '-tq', str(archives[0])], check=True)
 
     def test_invalid_backup_mode_fails_before_rcon_or_backup_creation(self):
         (self.root / 'ops/state.json').write_text('{')

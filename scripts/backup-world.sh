@@ -63,6 +63,10 @@ ln -T -- "$staged_archive" "$out"
 ln -T -- "$staged_checksum" "${out}.sha256"
 git_head=$(git rev-parse --short HEAD 2>/dev/null || echo none)
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "$(basename "$out")" "$size" "$sha" "$git_head" "$label/$mode" >> backups/MANIFEST.tsv
+record=$(jq -nc --arg operator "${OPS_BY:-Claude (operator)}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg f "$(basename "$out")" --arg l "$label" --arg m "$mode" --arg s "$sha" \
+  '{ts_utc:$ts,kind:"backup",reason:("world backup ("+$l+")"),changes:[("backups/"+$f)],sha256:$s,study_mode:$m,by:$operator,trial_validity:null}')
+if ! ops_append_ledger ops/interventions.jsonl "$record"; then
+  echo "ERROR: Verified archive published at $out but intervention ledger append failed; reconcile before retrying." >&2
+  exit 1
+fi
 echo "[backup] ok $out ($((size/1024/1024)) MB, sha256 $sha)"
-jq -nc --arg operator "${OPS_BY:-Claude (operator)}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg f "$(basename "$out")" --arg l "$label" --arg m "$mode" --arg s "$sha" \
-  '{ts_utc:$ts,kind:"backup",reason:("world backup ("+$l+")"),changes:[("backups/"+$f)],sha256:$s,study_mode:$m,by:$operator,trial_validity:null}' >> ops/interventions.jsonl
