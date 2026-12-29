@@ -1,8 +1,10 @@
 import copy
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -116,6 +118,31 @@ class ReviewToolTests(unittest.TestCase):
                 self.extract(output=output)
         self.assertEqual(output.read_text(), "another writer")
         self.assertFalse(list(self.root.glob(".review-output-*")))
+
+    def test_extract_hashes_large_index_without_loading_it_into_memory(self):
+        self.build_fixture()
+        # Reproduce a larger real SQLite index without adding review records.
+        # Hashing must not allocate the entire artifact merely to select a row.
+        with sqlite3.connect(self.index) as db:
+            db.execute("CREATE TABLE padding(payload BLOB)")
+            db.execute("INSERT INTO padding VALUES(zeroblob(?))", (48 * 1024 * 1024,))
+        self.assertGreater(self.index.stat().st_size, 48 * 1024 * 1024)
+        with self.index.open("rb") as handle:
+            expected = hashlib.file_digest(handle, "sha256").hexdigest()
+
+        tracemalloc.start()
+        try:
+            packet = self.extract(limit=1)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(packet["provenance"]["index_sha256"], expected)
+        # The separate manifest reader may reserve up to 32 MiB while
+        # reading. Even so, the packet extraction must remain below the
+        # size of the index itself.
+        self.assertLess(peak, 40 * 1024 * 1024)
+        with self.index.open("rb") as handle:
+            self.assertEqual(hashlib.file_digest(handle, "sha256").hexdigest(), expected)
 
     def test_extract_is_deterministic_blinded_and_provenance_bound(self):
         candidates = self.build_fixture()

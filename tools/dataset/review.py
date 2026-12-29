@@ -307,7 +307,25 @@ def _index_records(index_path, candidates, manifest_hash):
     before = index_path.stat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("index must be a regular file")
-    index_hash = _sha_bytes(_safe_input(index_path, max(MAX_JSON_BYTES, before.st_size)))
+    identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+    # The historical index may be much larger than the review packet. Stream
+    # its provenance hash instead of allocating the full SQLite file in RAM.
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(index_path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or identity(opened) != identity(before):
+            raise ValueError("index changed before hashing")
+        remaining = opened.st_size
+        while remaining:
+            chunk = handle.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError("index changed while hashing")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if handle.read(1) or identity(os.fstat(handle.fileno())) != identity(before):
+            raise ValueError("index changed while hashing")
+    index_hash = digest.hexdigest()
     uri = index_path.as_uri() + "?mode=ro&immutable=1"
     rows = {}
     with sqlite3.connect(uri, uri=True) as db:
@@ -341,7 +359,6 @@ def _index_records(index_path, candidates, manifest_hash):
         except sqlite3.DatabaseError as error:
             raise ValueError(f"invalid read-only index: {error}") from error
     after = index_path.stat()
-    identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
     if identity(before) != identity(after):
         raise ValueError("index changed while reading")
     return rows, index_hash
