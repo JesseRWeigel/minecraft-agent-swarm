@@ -1006,6 +1006,51 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchmarkError, "duplicate run"):
                 run_benchmark(root / "experiment.json")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux address-space limits")
+    def test_cli_rejects_sparse_large_matrix_without_materializing_cross_product(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            scenario_path = root / "scenarios.json"
+            scenarios = json.loads(scenario_path.read_text())
+            template = scenarios["scenarios"][0]
+            scenarios["scenarios"].extend(
+                {**template, "id": f"extra-{number}"} for number in range(600)
+            )
+            self.write_json(scenario_path, scenarios)
+            manifest_path = root / "experiment.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["scenario_manifest"]["sha256"] = hashlib.sha256(
+                scenario_path.read_bytes()
+            ).hexdigest()
+            manifest["seeds"].extend(range(1000, 2000))
+            self.write_json(manifest_path, manifest)
+
+            # 1.8M implied runs, just 60 recorded. Validation should identify
+            # the first absent run within the same small memory budget as
+            # reading the manifests, rather than expanding the cross product.
+            output = root / "report.json"
+            for args in (
+                ("validate", "--manifest", str(manifest_path)),
+                ("run", "--manifest", str(manifest_path), "--output", str(output)),
+            ):
+                with self.subTest(command=args[0]):
+                    result = subprocess.run([
+                        sys.executable, "-c",
+                        "import resource, runpy; "
+                        "resource.setrlimit(resource.RLIMIT_AS, (128 * 1024**2, 128 * 1024**2)); "
+                        "runpy.run_module('tools.benchmark.runner', run_name='__main__')",
+                        *args,
+                    ], cwd=ROOT, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(
+                        "missing run for scenario=navigate, condition=baseline, seed=1000",
+                        result.stderr,
+                    )
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(output.exists())
+
     def test_cli_reports_invalid_experiment_controls_without_a_traceback(self):
         cases = (
             (("adapter",), ["mock"], "experiment.adapter"),

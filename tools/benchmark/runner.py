@@ -101,20 +101,25 @@ def _normalize_metrics(raw: Any, label: str) -> dict[str, dict[str, int | float 
     return result
 
 
-def _expected_matrix(experiment: LoadedExperiment) -> list[tuple[str, str, int]]:
-    return [
+def _expected_matrix(experiment: LoadedExperiment) -> Iterable[tuple[str, str, int]]:
+    return (
         (scenario["id"], condition["id"], seed)
         for scenario in experiment.scenarios["scenarios"]
         for condition in experiment.conditions
         for seed in experiment.manifest["seeds"]
-    ]
+    )
 
 
 def _indexed_runs(
     experiment: LoadedExperiment,
 ) -> tuple[dict[tuple[str, str, int], tuple[int, dict[str, Any]]], list[tuple[str, str, int]]]:
-    expected_order = _expected_matrix(experiment)
-    expected = set(expected_order)
+    # Validate the observed keys against the dimensions independently. A
+    # compact but incomplete manifest can imply millions of missing rows;
+    # never expand the cross product before proving it is fully recorded.
+    scenario_ids = {scenario["id"] for scenario in experiment.scenarios["scenarios"]}
+    condition_ids = {condition["id"] for condition in experiment.conditions}
+    seeds = set(experiment.manifest["seeds"])
+    expected_count = len(scenario_ids) * len(condition_ids) * len(seeds)
     indexed: dict[tuple[str, str, int], tuple[int, dict[str, Any]]] = {}
     run_ids: set[str] = set()
     for index, raw in enumerate(experiment.observations["runs"]):
@@ -133,18 +138,21 @@ def _indexed_runs(
             raise BenchmarkError(
                 f"duplicate run for scenario={scenario_id}, condition={condition_id}, seed={seed}"
             )
-        if key not in expected:
+        if scenario_id not in scenario_ids or condition_id not in condition_ids or seed not in seeds:
             raise BenchmarkError(
                 f"unexpected run for scenario={scenario_id}, condition={condition_id}, seed={seed}"
             )
         indexed[key] = (index, run)
-    missing = [key for key in expected_order if key not in indexed]
-    if missing:
-        scenario_id, condition_id, seed = missing[0]
+    if len(indexed) != expected_count:
+        # With unique indexed keys, the first missing key is at most
+        # len(indexed) + 1 iterations away, even for a huge sparse matrix.
+        scenario_id, condition_id, seed = next(
+            key for key in _expected_matrix(experiment) if key not in indexed
+        )
         raise BenchmarkError(
             f"missing run for scenario={scenario_id}, condition={condition_id}, seed={seed}"
         )
-    return indexed, expected_order
+    return indexed, list(_expected_matrix(experiment))
 
 
 def _validated_steps(run: dict[str, Any]) -> int:
