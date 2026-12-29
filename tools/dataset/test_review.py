@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from index import build_index, sample_candidates
 import review
@@ -93,6 +94,28 @@ class ReviewToolTests(unittest.TestCase):
             start_rank=start_rank,
             limit=limit,
         )
+
+    def test_extract_failed_sync_does_not_publish_partial_packet(self):
+        self.build_fixture()
+        output = self.root / "failed.json"
+        with patch("review.os.fsync", side_effect=OSError("simulated disk failure")):
+            with self.assertRaisesRegex(OSError, "simulated disk failure"):
+                self.extract(output=output)
+        self.assertFalse(output.exists())
+        self.assertFalse(list(self.root.glob(".review-output-*")))
+        packet = self.extract(output=output)
+        self.assertEqual(json.loads(output.read_text()), packet)
+
+    def test_extract_does_not_replace_concurrent_output(self):
+        self.build_fixture()
+        output = self.root / "raced.json"
+        def concurrent_writer(fd):
+            output.write_text("another writer", encoding="utf-8")
+        with patch("review.os.fsync", side_effect=concurrent_writer):
+            with self.assertRaises(FileExistsError):
+                self.extract(output=output)
+        self.assertEqual(output.read_text(), "another writer")
+        self.assertFalse(list(self.root.glob(".review-output-*")))
 
     def test_extract_is_deterministic_blinded_and_provenance_bound(self):
         candidates = self.build_fixture()

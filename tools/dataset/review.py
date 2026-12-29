@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import tempfile
 
 from index import MAX_LINE_BYTES, decode, load_manifest, safe_file
 
@@ -241,16 +242,23 @@ def _write_exclusive(path, value):
     if not path.parent.is_dir() or path.parent.is_symlink():
         raise ValueError("output parent must be an existing non-symlink directory")
     data = json.dumps(value, sort_keys=True, indent=2, ensure_ascii=True).encode() + b"\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    # Stage and sync a private sibling before atomically publishing. Exclusive
+    # linking preserves another writer's output if it appeared during staging.
+    fd, scratch = tempfile.mkstemp(prefix=".review-output-", dir=path.parent)
     try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("review output write made no progress")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.link(scratch, path)
     finally:
-        os.close(fd)
+        Path(scratch).unlink(missing_ok=True)
 
 
 def _protocol(rubric_text):
