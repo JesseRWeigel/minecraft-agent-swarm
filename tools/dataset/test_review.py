@@ -2,6 +2,8 @@ import copy
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import tracemalloc
@@ -307,6 +309,48 @@ class ReviewToolTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.extract(output=existing)
         self.assertEqual(existing.read_text(encoding="utf-8"), "preserve")
+
+    def test_extraction_binds_candidate_to_archive_not_only_index(self):
+        self.build_fixture()
+        doc = json.loads(self.queue.read_text())
+        candidate = doc["candidates"][0]
+        # A stale/rebuilt derivative queue and index can agree with each
+        # other while describing a different actor/action than the raw line.
+        candidate["bot"] = "Wrong bot"
+        with sqlite3.connect(self.index) as db:
+            db.execute("UPDATE records SET bot=? WHERE id=?", (candidate["bot"], candidate["record_id"]))
+        self.queue.write_text(json.dumps(doc))
+        output = self.root / "packet.json"
+        snapshots = [path.read_bytes() for path in (self.manifest, self.source, self.index, self.queue)]
+        result = subprocess.run([
+            sys.executable, str(Path(review.__file__)), "extract",
+            "--manifest", str(self.manifest), "--index", str(self.index),
+            "--candidates", str(self.queue), "--rubric", str(self.rubric),
+            "--start-rank", "1", "--limit", "1", "--output", str(output),
+        ], capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("candidate identity does not match archive evidence", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual([path.read_bytes() for path in (self.manifest, self.source, self.index, self.queue)], snapshots)
+
+    def test_rehashed_packet_cannot_relabel_sampled_evidence(self):
+        self.build_fixture()
+        packet = self.extract(limit=1)
+        for field, replacement in (
+            ("bot", "Wrong bot"), ("timestamp", "2026-09-12T00:00:00Z"),
+            ("action", "wrong_action"), ("record_id", "wrong-record-id"),
+            ("session_id", "wrong-session"),
+        ):
+            with self.subTest(field=field):
+                modified = copy.deepcopy(packet)
+                modified["candidates"][0][field] = replacement
+                modified["packet_sha256"] = review._hash_value({**modified, "packet_sha256": ""})
+                path = self.root / ("forged-" + field + ".json")
+                path.write_text(json.dumps(modified))
+                output = self.root / ("scaffold-" + field + ".json")
+                with self.assertRaisesRegex(ValueError, "candidate identity does not match archive evidence"):
+                    create_scaffold(path, "reviewer-a", "model-a", output)
+                self.assertFalse(output.exists())
 
     def valid_review_document(self, packet):
         reviews = []

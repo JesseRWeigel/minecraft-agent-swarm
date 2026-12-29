@@ -522,6 +522,25 @@ def _read_sources(manifest_path, manifest, needed):
     return captured
 
 
+def _check_candidate_identity(candidate, primary_line, source_hash):
+    """Bind the derivative candidate identity to its sampled evidence line."""
+    if primary_line["availability"] != "available":
+        raise ValueError("candidate main line is unavailable")
+    record = primary_line["record"]
+    # The historical index derives these identifiers from the immutable
+    # source path, digest and row number, not from the candidate queue.
+    expected = {
+        "record_id": f'{source_hash}:{primary_line["line_no"]}',
+        "session_id": Path(candidate["source_relpath"]).stem,
+        "line_no": primary_line["line_no"],
+        "bot": record["bot"],
+        "timestamp": record["timestamp"],
+        "action": record["decision"].get("action"),
+    }
+    if any(candidate[key] != value for key, value in expected.items()):
+        raise ValueError("candidate identity does not match archive evidence")
+
+
 def extract_packet(manifest_path, index_path, candidate_path, rubric_path, output_path, start_rank=61, limit=60):
     manifest_path = Path(manifest_path).absolute()
     index_path = Path(index_path).absolute()
@@ -568,8 +587,9 @@ def extract_packet(manifest_path, index_path, candidate_path, rubric_path, outpu
                 "censored": any(line["availability"] != "available" for line in segment_lines),
                 "evidence_lines": segment_lines,
             })
-        if source["lines"][candidate["line_no"]]["availability"] != "available":
-            raise ValueError("candidate main line is unavailable")
+        _check_candidate_identity(
+            candidate, source["lines"][candidate["line_no"]], source["entry"]["sha256"]
+        )
         packet_candidates.append({
             "review_number": review_number,
             "candidate_rank": rank,
@@ -737,8 +757,9 @@ def _validate_packet(packet):
             candidate["evidence_lines"], start_line, end_line,
             candidate["initial_window_censored"], "initial",
         )
-        if candidate["evidence_lines"][line_no - start_line]["availability"] != "available":
-            raise ValueError("packet candidate main line is unavailable")
+        _check_candidate_identity(
+            candidate, candidate["evidence_lines"][line_no - start_line], candidate["source_sha256"]
+        )
 
         _, expected_segments = _ranges({
             "window_start_line": expected_start, "window_end_line": expected_end,
