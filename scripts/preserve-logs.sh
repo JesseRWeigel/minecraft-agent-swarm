@@ -14,7 +14,18 @@ if (( ${#sources[@]} == 0 )); then
   echo "NO_RUN_LOGS"
   exit 0
 fi
+# A matching name is not sufficient evidence of a run log. In particular,
+# rsync -a would archive a symlink instead of its bytes, leaving a dangling
+# archive when /tmp is cleaned, or recursively copy a matching directory.
+for path in "${sources[@]}"; do
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    echo "Not a regular run log: $path" >&2
+    exit 1
+  fi
+done
 mkdir -p logs/bot-runs
-rsync -a --no-perms --no-owner --no-group "${sources[@]}" logs/bot-runs/
+# Preserve regular-file timestamps, without recursively copying directories,
+# links, devices or special files. This is not an atomic source snapshot.
+rsync -t -- "${sources[@]}" logs/bot-runs/
 n=$(ls logs/bot-runs | wc -l); sz=$(du -sh logs/bot-runs | cut -f1)
 echo "PRESERVED_RUN_LOGS=$n SIZE=$sz"
