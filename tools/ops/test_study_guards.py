@@ -272,7 +272,10 @@ esac
         for invalid in ['{', '{}', '{"perBot":null}', '{"perBot":{"Atlas":{"deaths":-1}}}',
                         '{"perBot":{"Atlas":{"actions":true}}}',
                         '{"perBot":{"Atlas,Other":{"actions":8}}}',
-                        '{"perBot":{"Atlas":{"actions":1000000000001}}}']:
+                        '{"perBot":{"Atlas":{"actions":1000000000001}}}',
+                        '{"perBot":{"Atlas":{"deaths":9,"deaths":0}}}',
+                        '{"perBot":null,"perBot":{}}',
+                        '{"perBot":{},"milestones":[NaN]}']:
             with self.subTest(invalid=invalid):
                 session.write_text(invalid)
                 result = self.run_script('swarm-health.sh')
@@ -280,6 +283,35 @@ esac
                 self.assertIn('session_stats_invalid', result.stdout)
                 self.assertNotIn('ALERTS=none', result.stdout)
                 self.assertEqual(state.read_bytes(), before)
+        # A matching path may be a link or a FIFO rather than a scoreboard.
+        session.unlink()
+        elsewhere = self.root / 'unrelated.json'
+        elsewhere.write_text(json.dumps(good))
+        session.symlink_to(elsewhere)
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('session_stats_invalid', result.stdout)
+        self.assertEqual(state.read_bytes(), before)
+        session.unlink()
+        os.mkfifo(session)
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('session_stats_invalid', result.stdout)
+        self.assertEqual(state.read_bytes(), before)
+        session.unlink()
+        session.mkdir()
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('session_stats_invalid', result.stdout)
+        self.assertEqual(state.read_bytes(), before)
+        session.rmdir()
+        # A corrupted oversized snapshot is rejected before allocation.
+        with session.open('wb') as handle:
+            handle.truncate(16 * 1024 * 1024 + 1)
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('session_stats_invalid', result.stdout)
+        self.assertEqual(state.read_bytes(), before)
         session.write_text(json.dumps(good))
         result = self.run_script('swarm-health.sh')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
