@@ -45,11 +45,42 @@ class PreserveLogsTests(unittest.TestCase):
 
     def test_success_passes_actual_source_and_preserves_existing_archive(self):
         (self.root / 'source/bot-run-1.log').write_bytes(b'new evidence')
-        result = self.run_script('shift 4; cp -- "$@"')
+        result = self.run_script('shift 2; cp -- "$@"')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('PRESERVED_RUN_LOGS=2', result.stdout)
         self.assertEqual((self.root / 'logs/bot-runs/bot-run-1.log').read_bytes(), b'new evidence')
         self.assertEqual(self.saved.read_bytes(), b'previous evidence')
+
+    def test_symlink_source_rejected_before_transfer(self):
+        outside = self.root / 'outside.txt'
+        outside.write_bytes(b'not a run log')
+        (self.root / 'source/bot-run-1.log').symlink_to(outside)
+        result = self.run_script('echo transfer-invoked; exit 0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('transfer-invoked', result.stdout)
+        self.assertNotIn('PRESERVED_RUN_LOGS=', result.stdout)
+        self.assertIn('bot-run-1.log', result.stderr)
+        self.assertEqual(self.saved.read_bytes(), b'previous evidence')
+
+    def test_directory_and_fifo_sources_rejected_before_transfer(self):
+        for kind in ('directory', 'fifo'):
+            with self.subTest(kind=kind):
+                invalid = self.root / 'source/bot-run-1.log'
+                if kind == 'directory':
+                    invalid.mkdir()
+                else:
+                    invalid = self.root / 'source/bot-run-2.log'
+                    os.mkfifo(invalid)
+                result = self.run_script('echo transfer-invoked; exit 0')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('transfer-invoked', result.stdout)
+                self.assertNotIn('PRESERVED_RUN_LOGS=', result.stdout)
+                self.assertIn(invalid.name, result.stderr)
+                self.assertEqual(self.saved.read_bytes(), b'previous evidence')
+                if kind == 'directory':
+                    invalid.rmdir()
+                else:
+                    invalid.unlink()
 
     @unittest.skipUnless(shutil.which('rsync') or os.environ.get('GITHUB_ACTIONS') == 'true',
                          'requires rsync')
