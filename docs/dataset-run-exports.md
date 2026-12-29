@@ -96,6 +96,12 @@ python3 tools/dataset/run_export.py report \
 Verification independently recounts accepted physical event rows (including
 duplicate event IDs), distinct episode IDs and distinct well-formed payload
 references in the archived event stream using the exporter's acceptance rules.
+It verifies that those exact content-addressed hashes partition into copied
+payloads and uniquely identified missing-payload findings, rather than trusting
+counts alone. Retained corrupt payloads must have the expected hash in their
+canonical paths and an audit finding matching both that expected hash and the
+actual archived hash. The identity reconciliation uses temporary SQLite tables;
+it does not require holding every reference in memory.
 It also validates the reported last complete-line cutoff, even when a partial
 tail was retained. This checks internal archive consistency, not authenticity
 or independent episode completion.
