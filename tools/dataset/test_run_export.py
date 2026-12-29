@@ -367,6 +367,27 @@ class RunExportTests(unittest.TestCase):
         self.assertEqual(self.event_file.read_bytes(), source_bytes)
         verify_manifest(output / "manifest.json")
 
+    def test_export_cli_audits_unpaired_surrogate_event_id(self):
+        self.assert_export_cli_audits_malformed_field("eventId", "bad\ud800")
+
+    def test_export_cli_audits_unpaired_surrogate_action_id(self):
+        self.assert_export_cli_audits_malformed_field("actionId", "bad\udfff")
+
+    def test_invalid_unicode_evidence_reference_is_audited(self):
+        self.add_event("observation", event_id="one", payload={
+            "evidenceRefs": ["bad\ud800", "sha256:" + "b" * 64],
+            "unrelated_model_text": "bad\udfff",
+        })
+        self.add_event("observation", event_id="two-\U0001f41f")
+        self.write_events()
+
+        result = self.export()
+
+        self.assertEqual(result["totals"]["events"], 2)
+        self.assertEqual(result["audit"]["by_kind"]["invalid_evidence_reference_schema"], 1)
+        self.assertEqual(result["audit"]["by_kind"]["evidence_reference_outside_run"], 1)
+        verify_manifest(self.base / "export" / "manifest.json")
+
     def test_export_cli_audits_object_event_kind_and_keeps_later_events(self):
         self.assert_export_cli_audits_malformed_field("kind", {"name": "observation"})
 
