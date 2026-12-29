@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { getTrackedServerAdvancement } from "./advancement-tree.js";
 
 /**
  * With online-mode=false the server derives player UUIDs from the name alone:
@@ -62,12 +63,9 @@ export function readEarned(botName: string, serverDir = "server"): Set<string> {
     return lastGood.get(file) ?? earned;
   }
   for (const [key, value] of Object.entries(raw)) {
-    if (key === "DataVersion") continue;
-    const id = key.replace(/^minecraft:/, "");
-    // Recipe unlocks share the file but are not advancements.
-    if (id.startsWith("recipes/")) continue;
-    if (typeof value === "object" && value !== null && (value as { done?: unknown }).done === true) {
-      earned.add(id);
+    const tracked = getTrackedServerAdvancement(key);
+    if (tracked && typeof value === "object" && value !== null && (value as { done?: unknown }).done === true) {
+      earned.add(tracked.id);
     }
   }
   lastGood.set(file, earned);

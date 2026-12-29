@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { offlineUUID } from "./advancement-progress.js";
+import { appendSnapshot } from "./advancement-log.js";
+import { offlineUUID, readTeamEarned } from "./advancement-progress.js";
 import { TOTAL_ADVANCEMENTS } from "./advancement-tree.js";
+import { BOT_ROSTER } from "./role.js";
 
 const reportScript = fileURLToPath(new URL("../../scripts/advancement-report.ts", import.meta.url));
 
@@ -33,13 +35,44 @@ function reportFor(extra: Record<string, unknown>, teammateTimes: Record<string,
       timeout: 10000,
     });
     assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-    return JSON.parse(result.stdout);
+    const report = JSON.parse(result.stdout);
+    // The same server records drive the running swarm's curriculum and CSV.
+    // A public report that is correct on its own is not enough if those two
+    // other consumers silently count out-of-catalog achievements.
+    const roster = BOT_ROSTER.map((role) => role.name);
+    const serverDir = path.join(root, "server");
+    const earned = readTeamEarned(roster, serverDir);
+    const csv = path.join(root, "progress.csv");
+    // appendSnapshot reads the default server directory; the synthetic
+    // fixture is the only world in this temporary working directory.
+    const cwd = process.cwd();
+    try {
+      process.chdir(root);
+      appendSnapshot(roster, new Date("2026-01-01T12:00:00Z"), csv);
+    } finally {
+      process.chdir(cwd);
+    }
+    const [header, row] = readFileSync(csv, "utf8").trim().split("\n");
+    const fields = Object.fromEntries(header.split(",").map((key, index) => [key, row.split(",")[index]]));
+    assert.equal(Number(fields.total), report.earned);
+    assert.equal(Number(fields.possible), report.total);
+    for (const category of ["story", "nether", "end", "adventure", "husbandry"]) {
+      assert.equal(Number(fields[category]), report.categories[category].earned, category);
+    }
+    assert.deepEqual([...earned].sort(), report.entries.map(({ id }: { id: string }) => id).sort());
+    return report;
   } finally {
     rmSync(root, { recursive: true });
   }
 }
 
-for (const id of ["minecraft:story/future_advancement", "minecraft:future/new_root"]) {
+for (const id of [
+  "minecraft:story/future_advancement",
+  "minecraft:future/new_root",
+  "custom:story/root",
+  "story/root",
+  "minecraft:recipes/misc/charcoal",
+]) {
   test(`advancement report excludes ${id} from the tracked total`, () => {
     const report = reportFor({
       [id]: { done: true, criteria: { test: "2026-01-01 11:00:00 +0000" } },
