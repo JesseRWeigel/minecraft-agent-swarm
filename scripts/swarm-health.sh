@@ -167,13 +167,36 @@ else
 fi
 
 # ── Session stats ──────────────────────────────────────────────────────────
-SESSION=$(ls -t logs/sessions/*.json 2>/dev/null | head -1)
+SESSION=$(ls -td -- logs/sessions/*.json 2>/dev/null | head -1)
 if [[ -n "$SESSION" ]]; then
   echo "SESSION=$(basename "$SESSION" .json)"
   # Sum deaths and deposits across bots without needing jq.
   if ! STATS=$(python3 - "$SESSION" <<'PY' 2>/dev/null
-import json, re, sys
-d = json.load(open(sys.argv[1]))
+import json, os, re, stat, sys
+
+MAX_SESSION_BYTES = 16 * 1024 * 1024
+
+def reject_duplicates(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate session key")
+        value[key] = item
+    return value
+
+def reject_constant(token):
+    raise ValueError("nonfinite session value")
+
+# Never follow a misleading scoreboard link or wait on a named pipe.
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as handle:
+    metadata = os.fstat(handle.fileno())
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_SESSION_BYTES:
+        raise ValueError("invalid session snapshot file")
+    raw = handle.read(MAX_SESSION_BYTES + 1)
+if len(raw) > MAX_SESSION_BYTES:
+    raise ValueError("session snapshot too large")
+d = json.loads(raw, object_pairs_hook=reject_duplicates, parse_constant=reject_constant)
 # A failed or partial session read must not masquerade as zero activity.
 if not isinstance(d, dict) or not isinstance(d.get("perBot"), dict):
     raise ValueError("invalid session stats")
