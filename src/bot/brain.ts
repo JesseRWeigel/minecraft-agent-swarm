@@ -77,7 +77,7 @@ import { recordAction, recordSkillResult, checkInventoryMilestones } from "./sco
 import { getTechTreeLine } from "./curriculum.js";
 import { advancementLine } from "./advancement-line.js";
 import { readTeamEarned } from "./advancement-progress.js";
-import { recordTrajectory, type TrajectoryModelMetadata } from "./trajectory.js";
+import { recordTrajectory, type TrajectoryModelMetadata, type TrajectoryRecorder } from "./trajectory.js";
 import {
   appendEpisodeEvent,
   currentCollectionContext,
@@ -4505,11 +4505,18 @@ export class BotBrain {
     };
 
     const decision = await queryStrategic(context, this.recentHistory, memoryCtx, role);
-    const outcome = await this.executeDecision(decision);
+    await this.recordStrategicDecision(decision);
+  }
+
+  private async recordStrategicDecision(
+    decision: BrainDecision,
+    record: TrajectoryRecorder = recordTrajectory,
+  ): Promise<void> {
+    const outcome = await this.executeStrategicDecision(decision);
 
     // Exact provider messages and raw responses live in episode-events-v1.
     // The compact v2 trajectory joins them by requestId and the local outcome by actionId.
-    recordTrajectory({
+    record({
       schemaVersion: 2,
       bot: this.roleConfig.name,
       requestId: decision.metadata?.requestId ?? null,
@@ -4519,6 +4526,36 @@ export class BotBrain {
       model: trajectoryModelMetadata(decision),
       timestamp: new Date().toISOString(),
     });
+  }
+
+  private async executeStrategicDecision(decision: BrainDecision): Promise<ActionOutcome> {
+    // The model can be answering an old snapshot. Re-read live state before dispatch.
+    if (
+      this.stopped ||
+      this.paused ||
+      decision.action !== "go_to" ||
+      !(this.bot.health > 0 && this.bot.health <= 6) ||
+      !this.hostileWithin(16)
+    ) {
+      return this.executeDecision(decision);
+    }
+    if (
+      drownRescueActive(this.bot) ||
+      handsBusy(this.bot) ||
+      this.skillRunning(this.bot) ||
+      !this.roleConfig.allowedActions.includes("flee")
+    ) {
+      const capture = this.beginActionCapture(decision);
+      return this.finishActionCapture(
+        capture,
+        "blocked",
+        "strategic_live_threat_gate",
+        "Strategic walk blocked: critical health and a nearby hostile.",
+      );
+    }
+
+    this.log.info("Brain", `Strategic go_to at ${this.bot.health}/20 with a live hostile: fleeing instead`);
+    return this.executeDecision({ ...decision, action: "flee", params: {}, goal: undefined, goalSteps: undefined });
   }
 
   private async handleCritic(event: BrainEvent): Promise<void> {
