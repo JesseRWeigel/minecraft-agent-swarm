@@ -18,7 +18,7 @@ import sys
 import tempfile
 
 from manifest import (MAX_EVENT_LINE_BYTES, MAX_SHARD_BYTES, MAX_V2_ROOT_BYTES, ManifestReader,
-                      safe_archive_file, scan_events, strict_decode, verify_manifest)
+                      safe_archive_file, scan_events, strict_decode, verify_manifest, is_unicode_text)
 
 
 CHUNK_SIZE = 1024 * 1024
@@ -209,10 +209,12 @@ def _extract_evidence_refs(value) -> tuple[list[str], list[str]]:
                         schema_errors.append("evidenceRefs_not_array")
                     else:
                         for reference in item:
-                            if isinstance(reference, str):
-                                found.append(reference)
-                            else:
+                            if not isinstance(reference, str):
                                 schema_errors.append("evidenceRefs_item_not_string")
+                            elif not is_unicode_text(reference):
+                                schema_errors.append("evidenceRefs_item_invalid_unicode")
+                            else:
+                                found.append(reference)
                 else:
                     pending.append(item)
         elif isinstance(current, list):

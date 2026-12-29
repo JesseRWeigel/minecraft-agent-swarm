@@ -396,12 +396,23 @@ def _verify_file(path: Path, entry: dict) -> None:
         raise ManifestError(f"complete-line cutoff is not newline terminated: {entry['archive_relpath']}")
 
 
+def is_unicode_text(value: object) -> bool:
+    """Require text representable as UTF-8, including valid non-BMP characters."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _event_schema_errors(event: dict) -> list[str]:
     errors = []
     if type(event.get("schemaVersion")) is not int or event.get("schemaVersion") != 1:
         errors.append("schemaVersion")
     for field in ("eventId", "runId", "episodeId", "botId", "occurredAt", "kind"):
-        if not isinstance(event.get(field), str) or not event[field]:
+        if not is_unicode_text(event.get(field)) or not event[field]:
             errors.append(field)
     if type(event.get("sequence")) is not int or event.get("sequence", 0) < 1:
         errors.append("sequence")
@@ -417,7 +428,7 @@ def _event_schema_errors(event: dict) -> list[str]:
         errors.append("monotonicMs")
     for field in ("actionId", "requestId"):
         value = event.get(field)
-        if value is not None and (not isinstance(value, str) or not value):
+        if value is not None and (not is_unicode_text(value) or not value):
             errors.append(field)
     kind = event.get("kind")
     if not isinstance(kind, str) or kind not in EVENT_KINDS:
