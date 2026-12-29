@@ -26,7 +26,7 @@ write_transition() (
   printf '%s\n' "$proposed" > "$temporary"
   ops_mode "$temporary" >/dev/null
   chmod 600 "$temporary"
-  if ! printf '%s\n' "$record" >> "$LEDGER"; then
+  if ! ops_append_ledger "$LEDGER" "$record"; then
     echo "Cannot append transition ledger; previous mode retained." >&2
     exit 1
   fi
@@ -100,8 +100,9 @@ case "${1:-status}" in
     current_mode=$(jq -r '.mode' <<< "$snapshot")
     trial=$(jq -r '.trial // empty' <<< "$snapshot")
     # ops-state.sh log <kind> <reason> [changes] [commit] [run] [restart_utc] [validity-note]
-    jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg k "${2:?kind}" --arg r "${3:?reason}" --arg c "${4:-}" --arg commit "${5:-}" --arg run "${6:-}" --arg rst "${7:-}" --arg v "${8:-}" --arg m "$current_mode" --arg t "$trial" \
-      '{ts_utc:$ts,kind:$k,reason:$r,changes:($c|split(",")|map(select(length>0))),commit:$commit,run:($run|tonumber? // null),restart_utc:$rst,restart_source:"supervisor log",deploy_point:"hourly cycle restart",by:$operator,study_mode:$m,trial:(if $t=="" then null else $t end),trial_validity:(if $v=="" then null else $v end)}' >> "$LEDGER"
+    record=$(jq -nc --arg operator "$OPERATOR" --arg ts "$(now)" --arg k "${2:?kind}" --arg r "${3:?reason}" --arg c "${4:-}" --arg commit "${5:-}" --arg run "${6:-}" --arg rst "${7:-}" --arg v "${8:-}" --arg m "$current_mode" --arg t "$trial" \
+      '{ts_utc:$ts,kind:$k,reason:$r,changes:($c|split(",")|map(select(length>0))),commit:$commit,run:($run|tonumber? // null),restart_utc:$rst,restart_source:"supervisor log",deploy_point:"hourly cycle restart",by:$operator,study_mode:$m,trial:(if $t=="" then null else $t end),trial_validity:(if $v=="" then null else $v end)}')
+    ops_append_ledger "$LEDGER" "$record"
     echo "logged";;
   *) echo "usage: $0 status|enter-maintenance <reason>|exit-maintenance|enter-evaluation <trial> [note]|exit-evaluation|log <kind> <reason> [changes] [commit] [run] [restart_utc] [validity]"; exit 2;;
 esac

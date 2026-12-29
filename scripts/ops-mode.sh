@@ -48,3 +48,32 @@ PY
 ops_mode() {
   ops_context "${1:-ops/state.json}" mode
 }
+
+# All operations writers use a regular, newline-delimited append target. Do
+# not follow links, block on a FIFO, or concatenate onto an interrupted record.
+# Lock the opened file so backup and mode/log writers serialize the tail check.
+ops_append_ledger() {
+  python3 - "$1" "$2" <<'PYCODE'
+import fcntl, json, os, stat, sys
+try:
+    record = sys.argv[2]
+    if '\n' in record or '\r' in record or not isinstance(json.loads(record), dict):
+        raise ValueError('expected a single JSON object')
+    data = (record + '\n').encode('utf-8')
+    fd = os.open(sys.argv[1], os.O_RDWR | os.O_APPEND | os.O_CREAT |
+                 os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+b', buffering=0) as ledger:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('ledger must be a regular file')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.fstat(fd).st_size:
+            ledger.seek(-1, os.SEEK_END)
+            if ledger.read(1) != b'\n':
+                raise ValueError('ledger has an incomplete final record; reconcile before retrying')
+        if ledger.write(data) != len(data):
+            raise OSError('short ledger append; reconcile before retrying')
+except (OSError, ValueError) as error:
+    print(f'Cannot append intervention ledger: {error}', file=sys.stderr)
+    sys.exit(1)
+PYCODE
+}
