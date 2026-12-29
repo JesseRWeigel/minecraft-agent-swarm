@@ -15,7 +15,12 @@
 
 import fs from "node:fs";
 import { offlineUUID, levelName } from "../src/bot/advancement-progress.js";
-import { ALL_ADVANCEMENTS, TOTAL_ADVANCEMENTS, getAdvancement } from "../src/bot/advancement-tree.js";
+import {
+  ALL_ADVANCEMENTS,
+  TOTAL_ADVANCEMENTS,
+  getAdvancement,
+  getTrackedServerAdvancement,
+} from "../src/bot/advancement-tree.js";
 import { BOT_ROSTER } from "../src/bot/role.js";
 
 interface Entry {
@@ -58,9 +63,9 @@ for (const b of BOT_ROSTER.map((r) => r.name)) {
     { done?: unknown; criteria?: Record<string, string> } | null
   >;
   for (const [rawId, v] of Object.entries(data)) {
-    if (!rawId.startsWith("minecraft:") || v?.done !== true) continue;
-    const id = rawId.slice("minecraft:".length);
-    if (!getAdvancement(id)) continue;
+    const tracked = getTrackedServerAdvancement(rawId);
+    if (!tracked || v?.done !== true) continue;
+    const id = tracked.id;
     let earliest: RecordedTime | undefined;
     for (const stamp of Object.values(v.criteria ?? {})) {
       const time = typeof stamp === "string" ? recordedTime(stamp) : undefined;

@@ -29,6 +29,15 @@ export function getAdvancement(id: string): AdvancementNode | undefined {
   return BY_ID.get(id);
 }
 
+/** Resolve a Paper record's exact vanilla ID against the tracked curriculum.
+ * Recipe unlocks, future catalog entries, custom namespaces and bare IDs are
+ * not evidence of a tracked completion. Keep live progress and public reports
+ * on the same denominator. */
+export function getTrackedServerAdvancement(rawId: string): AdvancementNode | undefined {
+  if (!rawId.startsWith("minecraft:")) return;
+  return getAdvancement(rawId.slice("minecraft:".length));
+}
+
 /**
  * Roots that are not actually free.
  *
