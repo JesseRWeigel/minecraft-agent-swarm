@@ -172,7 +172,7 @@ if [[ -n "$SESSION" ]]; then
   echo "SESSION=$(basename "$SESSION" .json)"
   # Sum deaths and deposits across bots without needing jq.
   if ! STATS=$(python3 - "$SESSION" <<'PY' 2>/dev/null
-import json, sys
+import json, re, sys
 d = json.load(open(sys.argv[1]))
 # A failed or partial session read must not masquerade as zero activity.
 if not isinstance(d, dict) or not isinstance(d.get("perBot"), dict):
@@ -180,14 +180,18 @@ if not isinstance(d, dict) or not isinstance(d.get("perBot"), dict):
 bots = d["perBot"]
 if not isinstance(d.get("milestones", []), list):
     raise ValueError("invalid milestones")
-for bot in bots.values():
+for name, bot in bots.items():
+    if name != name.strip() or not re.fullmatch(r"[A-Za-z0-9_. -]{1,128}", name):
+        raise ValueError("invalid bot name")
     if not isinstance(bot, dict):
         raise ValueError("invalid bot stats")
     for key in ("actions", "successes", "deaths", "deposits", "itemsDeposited"):
         value = bot.get(key, 0)
-        if type(value) is not int or value < 0:
+        if type(value) is not int or not 0 <= value <= 10**12:
             raise ValueError("invalid bot counter")
 tot = lambda k: sum(b.get(k, 0) for b in bots.values())
+if any(tot(k) > 10**12 for k in ("actions", "successes", "deaths", "deposits", "itemsDeposited")):
+    raise ValueError("session counter total exceeds supported range")
 acts, succ = tot("actions"), tot("successes")
 print(f"DEATHS={tot('deaths')}")
 print(f"DEPOSITS={tot('deposits')}")
@@ -274,9 +278,71 @@ PY
   STATE_FILE="${TMPDIR:-/tmp}/swarm-health-prev.txt"
   PREV_SESSION=""; PREV_DEPOSITS=""; PREV_DEATHS=""; PREV_ACTIONS=""; PREV_ITEMS="0"; PREV_TS=""
   PREV_DEATHS_BY_BOT=""
-  [[ -f "$STATE_FILE" && -r "$STATE_FILE" ]] && source "$STATE_FILE"
+  # The cache lives in a temporary directory and is data, not shell code.
+  # Preserve the existing format for valid prior samples; reject malformed
+  # samples atomically before any arithmetic or delta comparison.
+  if [[ -e "$STATE_FILE" || -L "$STATE_FILE" ]]; then
+    if PREV_SAMPLE=$(python3 - "$STATE_FILE" <<'PY_SAMPLE'
+import os, re, stat, sys
+
+keys = ("PREV_SESSION", "PREV_DEPOSITS", "PREV_DEATHS", "PREV_ACTIONS",
+        "PREV_ITEMS", "PREV_DEATHS_BY_BOT", "PREV_TS")
+number = r"(?:0|[1-9][0-9]{0,12})"
+def counter(value):
+    return re.fullmatch(number, value) and int(value) <= 10**12
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError()
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        raise ValueError()
+    lines = raw.decode("ascii").splitlines()
+    if len(lines) != len(keys):
+        raise ValueError()
+    values = []
+    for key, line in zip(keys, lines):
+        match = re.fullmatch(key + r'="([^"]*)"', line)
+        if not match:
+            raise ValueError()
+        values.append(match[1])
+    session, deposits, deaths, actions, items, per_bot, timestamp = values
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", session):
+        raise ValueError()
+    if not all(counter(v) for v in (deposits, deaths, actions, items, timestamp)):
+        raise ValueError()
+    seen = set()
+    for entry in per_bot.split(",") if per_bot else []:
+        match = re.fullmatch(r"([A-Za-z0-9_. -]{1,128}):(" + number + ")", entry)
+        if not match or match[1] != match[1].strip() or match[1] in seen or not counter(match[2]):
+            raise ValueError()
+        seen.add(match[1])
+    print("\n".join(values))
+except (OSError, ValueError):
+    sys.exit(1)
+PY_SAMPLE
+); then
+      mapfile -t previous <<< "$PREV_SAMPLE"
+      PREV_SESSION=${previous[0]}
+      PREV_DEPOSITS=${previous[1]}
+      PREV_DEATHS=${previous[2]}
+      PREV_ACTIONS=${previous[3]}
+      PREV_ITEMS=${previous[4]}
+      PREV_DEATHS_BY_BOT=${previous[5]}
+      PREV_TS=${previous[6]}
+    else
+      ALERTS+=("session_sample_invalid")
+    fi
+  fi
 
   SESSION_ID=$(basename "$SESSION" .json)
+  if [[ ! "$SESSION_ID" =~ ^[A-Za-z0-9._-]{1,160}$ ]]; then
+    ALERTS+=("session_stats_invalid")
+    echo "ALERTS=$(IFS=,; echo "${ALERTS[*]}")"
+    exit 1
+  fi
   if [[ "$PREV_SESSION" == "$SESSION_ID" && -n "$PREV_DEPOSITS" && -n "$PREV_ACTIONS" ]]; then
     ACTION_DELTA=$(( SESSION_ACTIONS - PREV_ACTIONS ))
     DEPOSIT_DELTA=$(( DEPOSITS - PREV_DEPOSITS ))

@@ -270,7 +270,9 @@ esac
         state = self.root / 'swarm-health-prev.txt'
         before = state.read_bytes()
         for invalid in ['{', '{}', '{"perBot":null}', '{"perBot":{"Atlas":{"deaths":-1}}}',
-                        '{"perBot":{"Atlas":{"actions":true}}}']:
+                        '{"perBot":{"Atlas":{"actions":true}}}',
+                        '{"perBot":{"Atlas,Other":{"actions":8}}}',
+                        '{"perBot":{"Atlas":{"actions":1000000000001}}}']:
             with self.subTest(invalid=invalid):
                 session.write_text(invalid)
                 result = self.run_script('swarm-health.sh')
@@ -282,6 +284,60 @@ esac
         result = self.run_script('swarm-health.sh')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('DELTA_ACTIONS=0 DELTA_DEPOSITS=0 DELTA_DEATHS=0', result.stdout)
+
+    def test_health_rejects_malformed_previous_sample_and_recovers(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 800;;
+  *etime*) echo 00:13:20;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB 0 0 localhost:40000 localhost:25565 users:(node,pid=1)"; done')
+        self.env['TMPDIR'] = str(self.root)
+        sessions = self.root / 'logs/sessions'
+        sessions.mkdir(parents=True)
+        (sessions / 'test.json').write_text('{"perBot":{"Atlas":{"actions":8,"deaths":1}}}')
+        self.assertEqual(self.run_script('swarm-health.sh').returncode, 0)
+        state = self.root / 'swarm-health-prev.txt'
+        valid = state.read_text()
+        for invalid in [
+            valid + 'UNEXPECTED="value"\n',
+            valid.replace('PREV_ACTIONS="8"', 'PREV_ACTIONS="08"'),
+            valid + 'PREV_ACTIONS="999"\n',
+            valid.replace('PREV_SESSION="test"\n', ''),
+        ]:
+            with self.subTest(invalid=invalid):
+                state.write_text(invalid)
+                result = self.run_script('swarm-health.sh')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('session_sample_invalid', result.stdout)
+                self.assertNotIn('DELTA_ACTIONS=', result.stdout)
+                recovered = self.run_script('swarm-health.sh')
+                self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+                self.assertIn('DELTA_ACTIONS=0 DELTA_DEPOSITS=0 DELTA_DEATHS=0', recovered.stdout)
+
+        # Non-regular cache paths are rejected without reading their target
+        # or waiting on a FIFO. A fresh regular sample replaces the entry.
+        target = self.root / 'unrelated.txt'
+        target.write_text('leave this untouched')
+        state.unlink()
+        state.symlink_to(target)
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('session_sample_invalid', result.stdout)
+        self.assertEqual(target.read_text(), 'leave this untouched')
+        self.assertFalse(state.is_symlink())
+        state.unlink()
+        os.mkfifo(state)
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('session_sample_invalid', result.stdout)
+        self.assertTrue(state.is_file())
+        self.assertEqual(self.run_script('swarm-health.sh').returncode, 0)
 
     def test_health_reports_failed_previous_sample_replacement(self):
         self.fake('ps', """
