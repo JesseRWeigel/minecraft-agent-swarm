@@ -32,7 +32,9 @@ The verifier recomputes the entire report rather than trusting its included
 summary, results, or provenance. It compares the **exact canonical report
 bytes** produced by the run command and prints their SHA-256 on success.
 Tampered, truncated, reformatted or mismatched reports and invalid input pins
-exit nonzero; the supplied report is never rewritten. Keep the original report
+exit nonzero; the supplied report is never rewritten. Supply a regular report
+file, not a symlink or special file; a replacement detected between inspecting
+and opening the report is also rejected. Keep the original report
 bytes and pinned evaluator revision when sharing an experiment. This checks
 reproducibility against the supplied observations, not whether those
 observations originated from real Minecraft or whether a model's claims are true.

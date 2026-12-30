@@ -1,11 +1,16 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from tools.benchmark.runner import BenchmarkError
+from tools.benchmark.verify_report import verify_report
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,6 +90,44 @@ class VerifyReportCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("not a regular file", result.stderr)
         self.assertFalse(missing.exists())
+
+    def test_symlink_to_exact_report_is_not_a_verifiable_artifact(self):
+        link = self.report.with_name("alias.json")
+        try:
+            link.symlink_to(self.report)
+        except (NotImplementedError, OSError):
+            self.skipTest("symlink creation unavailable")
+        result = self.verify(link)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.report.read_bytes(), self.original)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO unavailable")
+    def test_fifo_report_is_rejected_without_waiting_for_writer(self):
+        fifo = self.report.with_name("pipe.json")
+        os.mkfifo(fifo)
+        result = self.verify(fifo)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_path_replaced_by_identical_bytes_after_inspection_is_rejected(self):
+        replacement = self.report.with_name("replacement.json")
+        replacement.write_bytes(self.original)
+        original_lstat = Path.lstat
+
+        def swap_after_inspection(path):
+            observed = original_lstat(path)
+            if path == self.report:
+                os.replace(replacement, self.report)
+            return observed
+
+        with patch.object(Path, "lstat", swap_after_inspection):
+            with self.assertRaisesRegex(BenchmarkError, "report changed"):
+                verify_report(self.manifest, self.report)
+        self.assertEqual(self.report.read_bytes(), self.original)
 
     def test_input_path_errors_fail_closed_in_runner_and_verifier(self):
         original_manifest = self.manifest.read_bytes()
