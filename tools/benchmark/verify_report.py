@@ -11,7 +11,7 @@ from pathlib import Path
 import stat
 import sys
 
-from .runner import BenchmarkError, run_benchmark
+from .runner import BenchmarkError, run_benchmark, _SCORED_STATUSES
 
 
 def _verify_report(manifest_path: Path, report_path: Path) -> tuple[str, dict]:
@@ -105,19 +105,76 @@ def _markdown_summary(digest: str, report: dict) -> str:
     return "\n".join(lines)
 
 
+def _review_queue(digest: str, report: dict) -> dict:
+    """Locate reviewable evidence gaps, not a list of failures to retry."""
+    runs = report["runs"]
+    unscored = [
+        {field: row[field] for field in (
+            "run_id", "scenario_id", "condition_id", "seed", "status",
+            "reason_code", "source_ref")}
+        for row in runs if row["status"] not in _SCORED_STATUSES
+    ]
+    by_key = {
+        (row["scenario_id"], row["seed"], row["condition_id"]): row
+        for row in runs
+    }
+    gaps = []
+    for comparison in report["summary"]["paired_comparisons"]:
+        baseline = comparison["baseline_condition"]
+        candidate = comparison["candidate_condition"]
+        for before in runs:
+            if before["condition_id"] != baseline:
+                continue
+            after = by_key[(before["scenario_id"], before["seed"], candidate)]
+            old = before["recorded_actor_start_sha256"]
+            new = after["recorded_actor_start_sha256"]
+            if old is not None and old == new:
+                continue
+            gaps.append({
+                "scenario_id": before["scenario_id"],
+                "seed": before["seed"],
+                "baseline_condition": baseline,
+                "candidate_condition": candidate,
+                "baseline_run_id": before["run_id"],
+                "candidate_run_id": after["run_id"],
+                "start_status": "unavailable" if old is None or new is None else "different",
+                "baseline_source_ref": before["source_ref"],
+                "candidate_source_ref": after["source_ref"],
+            })
+    return {
+        "schema_version": 1,
+        "benchmark_id": report["benchmark_id"],
+        "report_sha256": digest,
+        "evidence_class": report["evidence_class"],
+        "claims_live_minecraft_outcomes": False,
+        "unscored_trials": unscored,
+        "start_evidence_gaps": gaps,
+        "review_policy": (
+            "Inspect original sources. Do not drop, rerun selectively, or overwrite trials. "
+            "Preserve the original report and preregister any replacement experiment."
+        ),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--summary", action="store_true", help="print verified Markdown aggregates")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true", help="print verified Markdown aggregates")
+    output.add_argument("--review-queue", action="store_true", help="print verified JSON evidence gaps")
     args = parser.parse_args(argv)
     try:
         digest, report = _verify_report(args.manifest, args.report)
     except BenchmarkError as exc:
         print(f"benchmark error: {exc}", file=sys.stderr)
         return 2
-    print(_markdown_summary(digest, report) if args.summary else
-          f"verified canonical benchmark report: SHA-256 {digest}")
+    if args.review_queue:
+        print(json.dumps(_review_queue(digest, report), indent=2, sort_keys=True))
+    elif args.summary:
+        print(_markdown_summary(digest, report))
+    else:
+        print(f"verified canonical benchmark report: SHA-256 {digest}")
     return 0
 
 
