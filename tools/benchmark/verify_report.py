@@ -14,6 +14,16 @@ import sys
 from .runner import BenchmarkError, run_benchmark, _SCORED_STATUSES
 
 
+def _same_report_snapshot(before: os.stat_result, after: os.stat_result) -> bool:
+    """Check identity and write-sensitive metadata, not read-sensitive atime."""
+    return (
+        stat.S_ISREG(after.st_mode)
+        and os.path.samestat(before, after)
+        and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    )
+
+
 def _verify_report(manifest_path: Path, report_path: Path) -> tuple[str, dict]:
     """Return both digest and recomputed report, only after exact verification."""
     # Validate all pinned inputs and the evaluator before considering any
@@ -36,10 +46,22 @@ def _verify_report(manifest_path: Path, report_path: Path) -> tuple[str, dict]:
         descriptor = os.open(report_path, flags)
         with os.fdopen(descriptor, "rb") as handle:
             opened = os.fstat(handle.fileno())
-            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(observed, opened):
+            if not _same_report_snapshot(observed, opened):
                 raise BenchmarkError(f"report changed or is not a regular file: {report_path}")
             # Never load an arbitrarily oversized supplied artifact.
             matches = handle.read(len(expected) + 1) == expected
+            # Exact bytes alone are insufficient if the underlying file was
+            # modified or the path now identifies a different artifact.
+            finished = os.fstat(handle.fileno())
+            try:
+                current = report_path.lstat()
+            except FileNotFoundError as exc:
+                raise BenchmarkError(f"report changed during read: {report_path}") from exc
+            if not (
+                _same_report_snapshot(opened, finished)
+                and _same_report_snapshot(finished, current)
+            ):
+                raise BenchmarkError(f"report changed during read: {report_path}")
     except BenchmarkError:
         raise
     except (OSError, ValueError) as exc:

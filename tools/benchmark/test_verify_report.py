@@ -215,6 +215,46 @@ class VerifyReportCliTests(unittest.TestCase):
                 verify_report(self.manifest, self.report)
         self.assertEqual(self.report.read_bytes(), self.original)
 
+    def test_same_inode_changed_after_open_is_rejected_even_if_bytes_match(self):
+        original_fstat = os.fstat
+        observed = self.report.stat()
+        mutated = False
+
+        def change_after_open(fd):
+            nonlocal mutated
+            info = original_fstat(fd)
+            if os.path.samestat(info, observed) and not mutated:
+                mutated = True
+                os.utime(self.report, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            return info
+
+        with patch("os.fstat", change_after_open):
+            with self.assertRaisesRegex(BenchmarkError, "report changed"):
+                verify_report(self.manifest, self.report)
+        self.assertTrue(mutated)
+        self.assertEqual(self.report.read_bytes(), self.original)
+
+    def test_path_replaced_after_open_cannot_verify_stale_descriptor(self):
+        replacement = self.report.with_name("replacement.json")
+        replacement.write_bytes(b"not canonical")
+        original_fstat = os.fstat
+        observed = self.report.stat()
+        mutated = False
+
+        def swap_after_open(fd):
+            nonlocal mutated
+            info = original_fstat(fd)
+            if os.path.samestat(info, observed) and not mutated:
+                mutated = True
+                os.replace(replacement, self.report)
+            return info
+
+        with patch("os.fstat", swap_after_open):
+            with self.assertRaisesRegex(BenchmarkError, "report changed"):
+                verify_report(self.manifest, self.report)
+        self.assertTrue(mutated)
+        self.assertEqual(self.report.read_bytes(), b"not canonical")
+
     def test_input_path_errors_fail_closed_in_runner_and_verifier(self):
         original_manifest = self.manifest.read_bytes()
         output = self.report.with_name("new-report.json")

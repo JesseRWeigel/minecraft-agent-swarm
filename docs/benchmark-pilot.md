@@ -28,6 +28,11 @@ python3 -m tools.benchmark.verify_report \
   --report /tmp/mock-benchmark-report.json
 ~~~
 
+The verifier checks file identity and write-sensitive metadata before and after
+reading the report. If a concurrent writer modifies the report or replaces its
+path during verification, detected changes invalidate the result even when the
+read bytes match. Verify stable local files; no filesystem lock is taken.
+
 For a short, shareable Markdown view of a verified report, add `--summary`:
 
 ~~~bash
