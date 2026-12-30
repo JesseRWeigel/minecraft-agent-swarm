@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 
 from .runner import BenchmarkError, run_benchmark
@@ -20,12 +22,27 @@ def verify_report(manifest_path: Path, report_path: Path) -> str:
     expected = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
     digest = hashlib.sha256(expected).hexdigest()
     try:
-        if not report_path.is_file():
+        try:
+            observed = report_path.lstat()
+        except FileNotFoundError as exc:
+            raise BenchmarkError(f"report is not a regular file: {report_path}") from exc
+        if not stat.S_ISREG(observed.st_mode):
             raise BenchmarkError(f"report is not a regular file: {report_path}")
-        with report_path.open("rb") as handle:
+        # Inspect the open file itself too: a pathname may be replaced after
+        # lstat. On POSIX, nonblocking open also prevents hanging on a raced
+        # FIFO, and nofollow prevents opening a raced symlink.
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(report_path, flags)
+        with os.fdopen(descriptor, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(observed, opened):
+                raise BenchmarkError(f"report changed or is not a regular file: {report_path}")
             # Never load an arbitrarily oversized supplied artifact.
             matches = handle.read(len(expected) + 1) == expected
-    except OSError as exc:
+    except BenchmarkError:
+        raise
+    except (OSError, ValueError) as exc:
         raise BenchmarkError(f"could not read report: {report_path}: {exc}") from exc
     if not matches:
         raise BenchmarkError(
