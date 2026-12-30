@@ -513,11 +513,13 @@ def _paired_comparison(
     deltas, scored_deltas, matching_start_scored_deltas = [], [], []
     matching_scored_pairs, matching_completed_pairs = [], []
     unknown_baseline = unknown_candidate = 0
+    seed_deltas: dict[int, list[int]] = {}
     for scenario_id, seed in units:
         before = statuses[scenario_id, seed, baseline]
         after = statuses[scenario_id, seed, candidate]
         delta = int(after == "completed") - int(before == "completed")
         deltas.append(delta)
+        seed_deltas.setdefault(seed, []).append(delta)
         before_scored = before in _SCORED_STATUSES
         after_scored = after in _SCORED_STATUSES
         before_start = actor_starts[scenario_id, seed, baseline]
@@ -553,6 +555,16 @@ def _paired_comparison(
         samples.append(sum(resample) / len(resample))
     samples.sort()
     completion_delta = sum(deltas)
+    # The complete planned matrix has the same scenarios for each seed.
+    # Resample whole seeds to keep within-seed outcomes together. This is a
+    # sensitivity diagnostic, not proof that different seeds are independent.
+    seed_means = [mean(seed_deltas[seed]) for seed in sorted(seed_deltas)]
+    cluster_generator = random.Random(int.from_bytes(seed_bytes[8:16], "big"))
+    cluster_samples = sorted(
+        sum(seed_means[cluster_generator.randrange(len(seed_means))] for _ in seed_means)
+        / len(seed_means)
+        for _ in range(2000)
+    )
     return {
         "baseline_condition": baseline,
         "candidate_condition": candidate,
@@ -581,6 +593,14 @@ def _paired_comparison(
         "unscored_pair_sensitivity": {
             "lower": round((completion_delta - unknown_baseline) / len(deltas), 6),
             "upper": round((completion_delta + unknown_candidate) / len(deltas), 6),
+        },
+        "seed_cluster_uncertainty": {
+            "method": "paired_seed_cluster_bootstrap_percentile",
+            "confidence": 0.95,
+            "resamples": 2000,
+            "clusters": len(seed_means),
+            "lower": round(_percentile(cluster_samples, 0.025), 6),
+            "upper": round(_percentile(cluster_samples, 0.975), 6),
         },
         "uncertainty": {
             "method": "paired_bootstrap_percentile",
@@ -675,10 +695,10 @@ def _summarize(rows: list[dict[str, Any]], experiment: LoadedExperiment) -> dict
         ],
         "interpretation": (
             "Descriptive results for frozen synthetic observations; paired intervals "
-            "resample matched scenario-seed units and are not Minecraft evidence."
+            "resample matched scenario-seed units; the seed-cluster diagnostic resamples whole seeds. Neither is Minecraft evidence."
             if experiment.manifest["adapter"] == "mock"
             else
-            "Descriptive replay results; paired intervals resample matched scenario-seed units."
+            "Descriptive replay results; paired intervals resample matched scenario-seed units, and the seed-cluster diagnostic resamples whole seeds."
         ),
     }
 

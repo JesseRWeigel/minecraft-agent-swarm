@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from tools.benchmark.runner import BenchmarkError, _condition_seed_summaries, run_benchmark
+from tools.benchmark.runner import BenchmarkError, _condition_seed_summaries, _paired_comparison, run_benchmark
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -729,6 +729,32 @@ class RunnerTests(unittest.TestCase):
             baseline = next(row for row in report["summary"]["conditions"] if row["condition_id"] == "baseline")
             metric = baseline["metrics"]["engineering"]["infrastructure_cost_usd"]
             self.assertEqual(metric, {"known": 2, "missing": len(baseline_rows) - 2, "mean": 1e308})
+
+    def test_seed_cluster_uncertainty_preserves_shared_seed_outcomes(self):
+        # Twenty scenarios per seed are perfectly correlated, not forty
+        # independent draws. The two seed clusters have opposite effects.
+        rows = []
+        for seed in (1, 2):
+            for scenario in range(20):
+                for condition in ("baseline", "candidate"):
+                    completed = (seed == 1) == (condition == "candidate")
+                    rows.append({
+                        "scenario_id": str(scenario), "seed": seed,
+                        "condition_id": condition,
+                        "status": "completed" if completed else "failed",
+                        "recorded_actor_start_sha256": None,
+                    })
+        result = _paired_comparison(rows, "baseline", "candidate", "cluster-example")
+        self.assertEqual(result["mean_paired_completion_delta"], 0)
+        self.assertLess(result["uncertainty"]["upper"], 1)
+        self.assertGreater(result["uncertainty"]["lower"], -1)
+        self.assertEqual(result["seed_cluster_uncertainty"], {
+            "method": "paired_seed_cluster_bootstrap_percentile",
+            "confidence": 0.95, "resamples": 2000, "clusters": 2,
+            "lower": -1.0, "upper": 1.0,
+        })
+        self.assertEqual(result, _paired_comparison(
+            list(reversed(rows)), "baseline", "candidate", "cluster-example"))
 
     def test_paired_comparison_uses_matching_scenario_seed_units(self):
         report = run_benchmark(FIXTURE)
