@@ -7,8 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
-from tools.benchmark.runner import BenchmarkError, _condition_seed_summaries, _paired_comparison, run_benchmark
+from tools.benchmark.runner import BenchmarkError, _condition_seed_summaries, _paired_comparison, _summarize, run_benchmark
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -799,6 +800,37 @@ runpy.run_module("tools.benchmark.runner", run_name="__main__")
         })
         self.assertEqual(result, _paired_comparison(
             list(reversed(rows)), "baseline", "candidate", "cluster-example"))
+
+    def test_many_conditions_summary_visits_matrix_linearly(self):
+        # Use valid metric shapes from the frozen synthetic fixture; add
+        # many conditions while preserving the scenario/seed pairing.
+        fixture = run_benchmark(FIXTURE)
+        template = next(row for row in fixture["runs"] if row["condition_id"] == "baseline")
+        ids = ["baseline", *[f"candidate-{i}" for i in range(47)]]
+        class CountedRows(list):
+            visits = 0
+
+            def __iter__(self):
+                for value in super().__iter__():
+                    self.visits += 1
+                    yield value
+
+        rows = CountedRows(
+            {**template, "condition_id": condition, "scenario_id": "scenario",
+             "seed": seed, "status": "completed" if (seed % 2) else "failed"}
+            for condition in ids for seed in range(4)
+        )
+        experiment = SimpleNamespace(
+            conditions=[{"id": name, "kind": "baseline" if index == 0 else "candidate"}
+                        for index, name in enumerate(ids)],
+            manifest={"seeds": list(range(4)), "benchmark_id": "many-conditions", "adapter": "mock"},
+            scenarios={"scenarios": [{"id": "scenario"}]},
+        )
+        summary = _summarize(rows, experiment)
+        self.assertEqual(len(summary["paired_comparisons"]), 47)
+        self.assertTrue(all(pair["pair_count"] == 4 and pair["mean_paired_completion_delta"] == 0
+                            for pair in summary["paired_comparisons"]))
+        self.assertLessEqual(rows.visits, 4 * len(rows))
 
     def test_paired_comparison_uses_matching_scenario_seed_units(self):
         report = run_benchmark(FIXTURE)

@@ -675,10 +675,18 @@ def _summarize(rows: list[dict[str, Any]], experiment: LoadedExperiment) -> dict
         for condition in experiment.conditions
         if condition["kind"] == "baseline"
     )
+    # Each baseline/candidate comparison only consumes those two
+    # conditions. Partition once instead of rebuilding full-matrix
+    # indexes for every candidate (quadratic in the condition count).
+    by_condition: dict[str, list[dict[str, Any]]] = {
+        condition_id: [] for condition_id in condition_ids
+    }
+    for row in rows:
+        by_condition[row["condition_id"]].append(row)
     return {
         "trial_count": len(rows),
         "conditions": [
-            _condition_summary(rows, condition_id) for condition_id in condition_ids
+            _condition_summary(by_condition[condition_id], condition_id) for condition_id in condition_ids
         ],
         "condition_seed": _condition_seed_summaries(
             rows, condition_ids, experiment.manifest["seeds"]
@@ -688,7 +696,8 @@ def _summarize(rows: list[dict[str, Any]], experiment: LoadedExperiment) -> dict
         ),
         "paired_comparisons": [
             _paired_comparison(
-                rows, baseline, condition_id, experiment.manifest["benchmark_id"]
+                by_condition[baseline] + by_condition[condition_id],
+                baseline, condition_id, experiment.manifest["benchmark_id"]
             )
             for condition_id in condition_ids
             if condition_id != baseline
