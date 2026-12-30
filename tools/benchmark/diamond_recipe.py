@@ -28,6 +28,15 @@ _GATHER_TOOLS = {
 }
 
 
+def validate_recipe_observation(reachable, can_place, table, furnace):
+    if not isinstance(reachable, (set, frozenset)) or not reachable <= _GATHER_TOOLS.keys():
+        raise ValueError("expected reachable resource kinds")
+    if any(type(flag) is not bool for flag in (can_place, table)):
+        raise ValueError("expected boolean observation flags")
+    if not isinstance(furnace, str) or furnace not in {"absent", "idle", "running", "ready", "unavailable"}:
+        raise ValueError("unknown furnace state")
+
+
 def decide_recipe(*, inventory, reachable, can_place, table, furnace,
                   stone_made, iron_collected, iron_made):
     """Return one action or a blocked disposition. Never mutate observations.
@@ -42,12 +51,9 @@ def decide_recipe(*, inventory, reachable, can_place, table, furnace,
         for k, v in inventory.items()
     ):
         raise ValueError("expected nonnegative integer inventory counts")
-    if not isinstance(reachable, (set, frozenset)) or not reachable <= _GATHER_TOOLS.keys():
-        raise ValueError("expected reachable resource kinds")
-    if any(type(flag) is not bool for flag in (can_place, table, stone_made, iron_made)):
+    validate_recipe_observation(reachable, can_place, table, furnace)
+    if any(type(flag) is not bool for flag in (stone_made, iron_made)):
         raise ValueError("expected boolean observation flags")
-    if furnace not in {"absent", "idle", "running", "ready", "unavailable"}:
-        raise ValueError("unknown furnace state")
     if (type(iron_collected) is not int or iron_collected < 0 or
             (iron_collected and not stone_made) or (iron_made and iron_collected < 3)):
         raise ValueError("inconsistent milestone receipts")

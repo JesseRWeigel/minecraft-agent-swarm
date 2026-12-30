@@ -7,8 +7,8 @@ independent witness authenticity is qualified by this module.
 
 from dataclasses import dataclass
 
-from .diamond_navigation import Navigator
-from .diamond_recipe import decide_recipe
+from .diamond_navigation import Navigator, checked_moves
+from .diamond_recipe import decide_recipe, validate_recipe_observation
 from .diamond_return import WitnessResult, valid_snapshot, verify
 
 
@@ -51,6 +51,19 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
     def observe():
         sample = runtime.observe()
         if not valid_snapshot(sample, spawn_xyz):
+            return None
+        # Validate all promised policy inputs at every boundary, not only
+        # the fields the next action happens to read.
+        try:
+            validate_recipe_observation(sample["reachable"], sample["can_place"],
+                                        sample["table"], sample["furnace"])
+            checked_moves(sample["pos"], sample["legal_moves"])
+            drop = sample["dropped_diamond"]
+            if type(sample["diamond_ore"]) is not bool or (
+                drop is not None and (not isinstance(drop, str) or not drop)
+            ):
+                return None
+        except (KeyError, ValueError):
             return None
         return {**sample, "inventory": dict(sample["inventory"])}
 

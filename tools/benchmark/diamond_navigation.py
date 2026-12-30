@@ -18,6 +18,15 @@ def adjacent(a, b):
     return dx + dz <= 1 and dy <= 1 and dx + dy + dz > 0
 
 
+def checked_moves(here, legal_moves):
+    if not isinstance(legal_moves, (list, tuple)) or len(legal_moves) > 14:
+        raise ValueError("expected a bounded one-hop move list")
+    legal = {position(raw) for raw in legal_moves}
+    if any(not adjacent(here, p) for p in legal):
+        raise ValueError("nonlocal move offered")
+    return legal
+
+
 @dataclass(frozen=True)
 class Decision:
     kind: str
@@ -46,11 +55,7 @@ class Navigator:
         if self.terminal is not None:
             return self.terminal
         here = position(pos)
-        if not isinstance(legal_moves, (list, tuple)) or len(legal_moves) > 14:
-            raise ValueError("expected a bounded one-hop move list")
-        legal = {position(raw) for raw in legal_moves}
-        if any(not adjacent(here, p) for p in legal):
-            raise ValueError("nonlocal move offered")
+        legal = checked_moves(here, legal_moves)
         if type(diamond_count) is not int or diamond_count < 0:
             raise ValueError("invalid local diamond count")
         if not self.path:
