@@ -82,6 +82,68 @@ class VerifyReportCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_review_queue_identifies_evidence_gaps_and_unequal_starts(self):
+        args = ("--manifest", str(self.manifest), "--report", str(self.report), "--review-queue")
+        result = self.run_module("verify_report", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        queue = json.loads(result.stdout)
+        report = json.loads(self.original)
+        self.assertEqual(queue["report_sha256"], hashlib.sha256(self.original).hexdigest())
+        self.assertEqual(queue["evidence_class"], "synthetic_mock")
+        self.assertEqual(queue["claims_live_minecraft_outcomes"], False)
+        pending = queue["unscored_trials"]
+        self.assertEqual(len(pending), 8)
+        self.assertEqual({r["status"] for r in pending},
+                         {"missing_telemetry", "interrupted", "invalid_initial"})
+        expected = [row for row in report["runs"] if row["status"] not in
+                    ("completed", "failed", "timed_out")]
+        for entry, row in zip(pending, expected):
+            self.assertEqual(entry, {field: row[field] for field in (
+                "run_id", "scenario_id", "condition_id", "seed", "status",
+                "reason_code", "source_ref")})
+        comparisons = queue["start_evidence_gaps"]
+        self.assertEqual(len(comparisons), 4)
+        self.assertTrue(all(row["start_status"] == "different" for row in comparisons))
+        by_id = {row["run_id"]: row for row in report["runs"]}
+        for pair in comparisons:
+            before = by_id[pair["baseline_run_id"]]
+            after = by_id[pair["candidate_run_id"]]
+            self.assertEqual((before["scenario_id"], before["seed"]),
+                             (after["scenario_id"], after["seed"]))
+            self.assertNotEqual(before["recorded_actor_start_sha256"],
+                                after["recorded_actor_start_sha256"])
+        self.assertEqual(self.run_module("verify_report", *args).stdout, result.stdout)
+        self.assertEqual(self.report.read_bytes(), self.original)
+        self.report.write_bytes(self.original.replace(b'"trial_count": 60', b'"trial_count": 61'))
+        result = self.run_module("verify_report", *args)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_review_queue_distinguishes_missing_start_from_equal_start(self):
+        observation = self.bundle / "observations.json"
+        document = json.loads(observation.read_text())
+        run = next(row for row in document["runs"] if row["run_id"] == "navigate-baseline-44")
+        run["initial_state"] = {}
+        observation.write_text(json.dumps(document))
+        manifest = json.loads(self.manifest.read_text())
+        manifest["observation_manifest"]["sha256"] = hashlib.sha256(
+            observation.read_bytes()).hexdigest()
+        self.manifest.write_text(json.dumps(manifest))
+        report_path = self.report.with_name("missing-start.json")
+        generated = self.run_module("runner", "run", "--manifest", str(self.manifest),
+                                    "--output", str(report_path))
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        result = self.run_module("verify_report", "--manifest", str(self.manifest),
+                                 "--report", str(report_path), "--review-queue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        queue = json.loads(result.stdout)
+        pairs = [row for row in queue["start_evidence_gaps"]
+                 if row["baseline_run_id"] == run["run_id"]]
+        self.assertEqual(len(pairs), 2)
+        self.assertTrue(all(row["start_status"] == "unavailable" for row in pairs))
+        self.assertIn(run["run_id"], {r["run_id"] for r in queue["unscored_trials"]})
+        self.assertNotIn("navigate-baseline-33", {r["run_id"] for r in queue["unscored_trials"]})
+
     def test_forged_success_and_forged_provenance_are_rejected(self):
         for alteration in ("status", "summary", "provenance"):
             with self.subTest(alteration=alteration):

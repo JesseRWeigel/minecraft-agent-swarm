@@ -43,6 +43,25 @@ verification, includes no model prose, and clearly labels synthetic/replay
 results as non-live evidence. Keep the original JSON and pinned manifest
 alongside the Markdown for independent verification of detailed metrics.
 
+For evidence collection review, use the machine-readable queue:
+
+~~~bash
+python3 -m tools.benchmark.verify_report \
+  --manifest tools/benchmark/fixtures/mock-pilot/experiment.json \
+  --report /tmp/mock-benchmark-report.json --review-queue
+~~~
+
+The queue locates every unscored trial (interrupted, missing telemetry, invalid
+initial state) by its original observation digest and record index; it also
+locates both ends of each paired comparison with different or unavailable
+recorded actor starts. Scored failures and timeouts are not retry candidates.
+This output is an inspection aid, not an instruction to rerun individual trials,
+alter the planned denominator, or silently replace evidence. Retain the original
+report and preregister a new experiment if repeating the study. The queue is
+digest-bound to the same canonical report, is emitted only on successful
+verification, and does not execute or contact any live system.
+It is separate from `--summary`, and omits model-generated prose.
+
 The verifier recomputes the entire report rather than trusting its included
 summary, results, or provenance. It compares the **exact canonical report
 bytes** produced by the run command and prints their SHA-256 on success.
