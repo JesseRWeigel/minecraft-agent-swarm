@@ -146,7 +146,9 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
             emit("pickup_diamond", ore_seq=ore_seq)
         sample = after
 
-    witness = verify(initial, terminal, events, complete=True,
+    # A malformed/missing receipt makes the action ledger incomplete even
+    # when the last observed position and inventory satisfy the goal.
+    witness = verify(initial, terminal, events, complete=reason != "invalid_action_receipt",
                      spawn_xyz=spawn_xyz, actor=actor, steps=steps)
     # The verifier's arrival radius is a scoring rule, not a controller
     # disposition; distinguish the planned return from other stops explicitly.

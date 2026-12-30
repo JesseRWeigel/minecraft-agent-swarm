@@ -187,3 +187,35 @@ class BaselineTests(unittest.TestCase):
         trial = run(sim, limit=2)
         self.assertEqual((trial.reason, trial.steps), ("action_limit", 2))
         self.assertEqual(len(sim.actions), 2)
+
+    def test_missing_action_receipt_cannot_certify_trial_even_inside_return_radius(self):
+        class ReceiptFault(Corridor):
+            def __init__(self, receipt):
+                super().__init__()
+                self.receipt = receipt
+
+            def advance(self, action):
+                if (action == Action("move", target=self.positions[1])
+                        and self.index == 2 and self.inventory.get("diamond")):
+                    self.actions.append(action)
+                    return self.receipt
+                return super().advance(action)
+
+        for receipt in (None, {}, Effect(1)):
+            with self.subTest(receipt=receipt):
+                sim = ReceiptFault(receipt)
+                trial = run(sim)
+                self.assertEqual(trial.reason, "invalid_action_receipt")
+                self.assertEqual(trial.steps, len(sim.actions))
+                self.assertEqual(sim.index, 2)
+                self.assertEqual(trial.witness.status, "missing_telemetry")
+                self.assertEqual(trial.witness.milestones, ())
+                self.assertEqual(trial.events[-1]["kind"], "pickup_diamond")
+
+        # A well-formed negative receipt is known evidence, and the last
+        # observation satisfies the verifier's independent arrival radius.
+        sim = ReceiptFault(Effect(False))
+        trial = run(sim)
+        self.assertEqual(trial.reason, "action_rejected")
+        self.assertEqual(trial.witness.status, "completed")
+        self.assertEqual(trial.witness.milestones, MILESTONES)
