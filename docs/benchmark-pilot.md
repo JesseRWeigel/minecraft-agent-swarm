@@ -28,6 +28,21 @@ python3 -m tools.benchmark.verify_report \
   --report /tmp/mock-benchmark-report.json
 ~~~
 
+For a short, shareable Markdown view of a verified report, add `--summary`:
+
+~~~bash
+python3 -m tools.benchmark.verify_report \
+  --manifest tools/benchmark/fixtures/mock-pilot/experiment.json \
+  --report /tmp/mock-benchmark-report.json --summary
+~~~
+
+This prints a digest-bound summary with planned and scored denominators,
+completion sensitivity to missing evidence, whole-seed uncertainty, and a
+scenario-by-condition breakdown. It only prints after exact canonical
+verification, includes no model prose, and clearly labels synthetic/replay
+results as non-live evidence. Keep the original JSON and pinned manifest
+alongside the Markdown for independent verification of detailed metrics.
+
 The verifier recomputes the entire report rather than trusting its included
 summary, results, or provenance. It compares the **exact canonical report
 bytes** produced by the run command and prints their SHA-256 on success.

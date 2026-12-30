@@ -58,6 +58,30 @@ class VerifyReportCliTests(unittest.TestCase):
         self.assertIn(hashlib.sha256(self.original).hexdigest(), result.stdout)
         self.assertEqual(self.report.read_bytes(), self.original)
 
+    def test_verified_markdown_summary_reports_coverage_and_uncertainty(self):
+        args = ("--manifest", str(self.manifest), "--report", str(self.report), "--summary")
+        result = self.run_module("verify_report", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(self.original)
+        self.assertIn("synthetic_mock", result.stdout)
+        self.assertIn("Not evidence of live Minecraft outcomes", result.stdout)
+        self.assertIn(hashlib.sha256(self.original).hexdigest(), result.stdout)
+        for row in report["summary"]["conditions"]:
+            self.assertIn(
+                f"| {row['condition_id']} | {row['completed']}/{row['trials']} | "
+                f"{row['scored_trials']}/{row['trials']} |", result.stdout,
+            )
+        for pair in report["summary"]["paired_comparisons"]:
+            self.assertIn(f"| {pair['candidate_condition']} | {pair['pair_count']} |", result.stdout)
+            cluster = pair["seed_cluster_uncertainty"]
+            self.assertIn(f"{cluster['lower']:+.2%} to {cluster['upper']:+.2%}", result.stdout)
+        self.assertEqual(self.run_module("verify_report", *args).stdout, result.stdout)
+        self.assertEqual(self.report.read_bytes(), self.original)
+        self.report.write_bytes(self.original.replace(b'"trial_count": 60', b'"trial_count": 61'))
+        result = self.run_module("verify_report", *args)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_forged_success_and_forged_provenance_are_rejected(self):
         for alteration in ("status", "summary", "provenance"):
             with self.subTest(alteration=alteration):
