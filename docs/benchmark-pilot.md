@@ -17,7 +17,7 @@ python3 -m tools.benchmark.runner run \
   --output /tmp/mock-benchmark-report.json
 ~~~
 
-The run command refuses to overwrite an existing output. Both commands read JSON only. The runner has no live adapter and contains no server, RCON, provider, world-reset, or shell execution path.
+The run command refuses to overwrite an existing output. Both commands read JSON only. Each manifest must be a regular non-symlink file no larger than 16 MiB. The loader checks the opened file against the inspected file, bounds the actual read, and rejects detected changes during inspection or reading, so a stale size check cannot bypass the limit. Use a stable local bundle; this is not a concurrent-writer or hostile-filesystem sandbox. The runner has no live adapter and contains no server, RCON, provider, world-reset, or shell execution path.
 
 To independently check a shared report against its frozen bundle and the exact
 pinned evaluator, use:

@@ -1,8 +1,10 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools.benchmark.manifest import ManifestError, load_experiment
 
@@ -258,6 +260,79 @@ class ManifestTests(unittest.TestCase):
         self.write("experiment.json", manifest)
         with self.assertRaisesRegex(ManifestError, "symlink"):
             load_experiment(self.root / "experiment.json")
+
+    def test_rejects_replaced_pinned_input_even_with_identical_bytes(self):
+        model = self.root / "model.json"
+        replacement = self.root / "replacement.json"
+        replacement.write_bytes(model.read_bytes())
+        original_lstat = Path.lstat
+
+        def replace_after_inspection(path, *args, **kwargs):
+            result = original_lstat(path, *args, **kwargs)
+            # _resolve_ref also checks symlinks. Wait for the size/type
+            # inspection inside _read_json, after that initial check.
+            if path == model and replace_after_inspection.calls == 1:
+                os.replace(replacement, model)
+            elif path == model:
+                replace_after_inspection.calls += 1
+            return result
+
+        replace_after_inspection.calls = 0
+        with patch.object(Path, "lstat", replace_after_inspection):
+            with self.assertRaisesRegex(ManifestError, "changed"):
+                load_experiment(self.root / "experiment.json")
+
+    def test_json_size_bound_cannot_be_bypassed_by_growth_after_lstat(self):
+        model = self.root / "model.json"
+        original = model.read_bytes()
+        limit = 4096
+        grown = original + b" " * (limit + 1 - len(original))
+        model.write_bytes(grown)
+        manifest = json.loads((self.root / "experiment.json").read_text())
+        manifest["model_manifest"] = self.ref("model.json")
+        self.write("experiment.json", manifest)
+        model.write_bytes(original)
+        original_lstat = Path.lstat
+
+        def grow_after_inspection(path, *args, **kwargs):
+            result = original_lstat(path, *args, **kwargs)
+            if path == model and grow_after_inspection.calls == 1:
+                with model.open("ab") as handle:
+                    handle.write(grown[len(original):])
+            elif path == model:
+                grow_after_inspection.calls += 1
+            return result
+
+        grow_after_inspection.calls = 0
+        with patch("tools.benchmark.manifest.MAX_JSON_BYTES", limit):
+            with patch.object(Path, "lstat", grow_after_inspection):
+                with self.assertRaisesRegex(ManifestError, "exceeds"):
+                    load_experiment(self.root / "experiment.json")
+
+    def test_actual_read_is_bounded_even_if_input_grows_after_open(self):
+        model = self.root / "model.json"
+        original = model.read_bytes()
+        limit = 4096
+        grown = original + b" " * (limit + 1 - len(original))
+        model.write_bytes(grown)
+        manifest = json.loads((self.root / "experiment.json").read_text())
+        manifest["model_manifest"] = self.ref("model.json")
+        self.write("experiment.json", manifest)
+        model.write_bytes(original)
+        model_info = model.stat()
+        original_fstat = os.fstat
+
+        def grow_after_open(descriptor):
+            result = original_fstat(descriptor)
+            if os.path.samestat(result, model_info) and result.st_size == len(original):
+                with model.open("ab") as handle:
+                    handle.write(grown[len(original):])
+            return result
+
+        with patch("tools.benchmark.manifest.MAX_JSON_BYTES", limit):
+            with patch.object(os, "fstat", grow_after_open):
+                with self.assertRaisesRegex(ManifestError, "exceeds"):
+                    load_experiment(self.root / "experiment.json")
 
     def test_rejects_live_adapter_and_incomplete_provenance(self):
         manifest = json.loads((self.root / "experiment.json").read_text())
