@@ -105,6 +105,50 @@ class RunnerTests(unittest.TestCase):
                     expected = "invalid_initial" if context in ("preloaded", "malformed_reset") else "missing_telemetry"
                     self.assertEqual(scored["status"], expected)
 
+    def test_cli_rejects_replaced_observation_bundle_without_writing_report(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            observations = root / "observations.json"
+            replacement = root / "replacement.json"
+            replacement.write_bytes(observations.read_bytes())
+            output = root / "report.json"
+            # Inject a deterministic file replacement at the inspection
+            # boundary of the actual CLI, not a timing-dependent race.
+            script = """
+import os
+from pathlib import Path
+import runpy
+import sys
+
+observations, replacement = map(Path, sys.argv[1:3])
+sys.argv[1:3] = []
+original_lstat = Path.lstat
+inspections = 0
+
+def replace_after_inspection(path, *args, **kwargs):
+    global inspections
+    result = original_lstat(path, *args, **kwargs)
+    if path == observations:
+        inspections += 1
+        if inspections == 2:
+            os.replace(replacement, observations)
+    return result
+
+Path.lstat = replace_after_inspection
+runpy.run_module("tools.benchmark.runner", run_name="__main__")
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(observations), str(replacement),
+                 "run", "--manifest", str(root / "experiment.json"),
+                 "--output", str(output)],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("observation_manifest changed", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_mock_fixture_is_complete_deterministic_and_explicit(self):
         first = run_benchmark(FIXTURE)
         second = run_benchmark(FIXTURE)

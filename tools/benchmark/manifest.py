@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -91,7 +92,34 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
     if info.st_size > MAX_JSON_BYTES:
         raise ManifestError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
     try:
-        raw = path.read_bytes()
+        # Validate the opened descriptor, not just the pathname inspected
+        # above. Nonblocking, nofollow opens (where supported) avoid following
+        # a raced symlink or waiting for a replaced FIFO.
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise ManifestError(f"{label} changed or is not a regular file: {path}")
+            if opened.st_size > MAX_JSON_BYTES:
+                raise ManifestError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
+            if (opened.st_size, opened.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                raise ManifestError(f"{label} changed during inspection: {path}")
+            # The descriptor may grow again after fstat. Bound the actual
+            # read independently of any metadata checks.
+            raw = handle.read(MAX_JSON_BYTES + 1)
+            if len(raw) > MAX_JSON_BYTES:
+                raise ManifestError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
+            finished = os.fstat(handle.fileno())
+            if (
+                len(raw) != opened.st_size
+                or (finished.st_size, finished.st_mtime_ns)
+                != (opened.st_size, opened.st_mtime_ns)
+            ):
+                raise ManifestError(f"{label} changed during read: {path}")
+    except ManifestError:
+        raise
     except (OSError, ValueError) as exc:
         raise ManifestError(f"could not read {label}: {str(path)!r}: {exc}") from exc
     digest = hashlib.sha256(raw).hexdigest()
