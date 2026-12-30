@@ -219,3 +219,42 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(trial.reason, "action_rejected")
         self.assertEqual(trial.witness.status, "completed")
         self.assertEqual(trial.witness.milestones, MILESTONES)
+
+    def test_malformed_intermediate_snapshot_cannot_certify_return(self):
+        class ObservationFault(Corridor):
+            def __init__(self, fault):
+                super().__init__()
+                self.fault = fault
+
+            def observe(self):
+                sample = super().observe()
+                if self.index == 2 and self.inventory.get("diamond"):
+                    # At this point the arrival radius passes; a future
+                    # observation may look normal again. Do not skip the fault.
+                    sample.update(self.fault)
+                return sample
+
+        for fault in ({"inventory": {"diamond": 1, "coal": -1}},
+                      {"inventory": None}, {"pos": (2, 62, True)},
+                      {"dimension": None}):
+            with self.subTest(fault=fault):
+                sim = ObservationFault(fault)
+                trial = run(sim)
+                self.assertEqual(trial.reason, "invalid_observation")
+                self.assertEqual(trial.witness.status, "missing_telemetry")
+                self.assertEqual(trial.witness.milestones, ())
+                self.assertEqual(trial.steps, len(sim.actions))
+                self.assertEqual(sim.index, 2)
+                self.assertEqual(trial.events[-1]["kind"], "pickup_diamond")
+
+    def test_invalid_initial_snapshot_is_reported_without_action(self):
+        class InitialFault(Corridor):
+            def observe(self):
+                return None
+
+        sim = InitialFault()
+        trial = run(sim)
+        self.assertEqual(trial.reason, "initial_state")
+        self.assertEqual(trial.witness.status, "missing_telemetry")
+        self.assertEqual(trial.steps, 0)
+        self.assertEqual(sim.actions, [])
