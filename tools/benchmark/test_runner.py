@@ -47,6 +47,64 @@ class RunnerTests(unittest.TestCase):
                             [f'{row["run_id"]}-craft-1'],
                         )
 
+    def test_cli_rejects_malformed_supplied_streams_even_with_other_missing_evidence(self):
+        mutations = (
+            ("iron-pickaxe-baseline-33", "observed_crafts", "preloaded"),
+            ("handoff-coordination-11", "observed_transfers", "missing_actor"),
+            ("recover-coordination-11", "observed_recovery_attempts", "missing_injections"),
+            ("recover-coordination-11", "observed_injections", "missing_attempts"),
+            ("iron-pickaxe-baseline-33", "observed_crafts", "malformed_reset"),
+        )
+        for run_id, stream, context in mutations:
+            with self.subTest(run_id=run_id, stream=stream, context=context):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    self.copy_fixture(root)
+                    path = root / "observations.json"
+                    observations = json.loads(path.read_text())
+                    row = next(r for r in observations["runs"] if r["run_id"] == run_id)
+                    if context == "malformed_reset":
+                        row["initial_state"][stream] = [{"event_id": ""}]
+                        row["final_state"].pop(stream)
+                    else:
+                        row["final_state"][stream].append(copy.deepcopy(row["final_state"][stream][0]))
+                        if context == "missing_actor":
+                            row["final_state"].pop("actors")
+                        elif context == "missing_injections":
+                            row["final_state"].pop("observed_injections")
+                        elif context == "missing_attempts":
+                            row["final_state"].pop("observed_recovery_attempts")
+                    self.write_json(path, observations)
+                    self.rehash_observations(root)
+                    output = root / "report.json"
+                    result = subprocess.run(
+                        [sys.executable, "-m", "tools.benchmark.runner", "run",
+                         "--manifest", str(root / "experiment.json"), "--output", str(output)],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("event_id", result.stderr)
+                    self.assertFalse(output.exists())
+
+                    # Removing only the malformed record preserves the normal
+                    # classification for missing or invalid evidence.
+                    if context == "malformed_reset":
+                        row["initial_state"][stream] = []
+                    else:
+                        row["final_state"][stream].pop()
+                    self.write_json(path, observations)
+                    self.rehash_observations(root)
+                    result = subprocess.run(
+                        [sys.executable, "-m", "tools.benchmark.runner", "run",
+                         "--manifest", str(root / "experiment.json"), "--output", str(output)],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(output.read_text())
+                    scored = next(r for r in report["runs"] if r["run_id"] == run_id)
+                    expected = "invalid_initial" if context in ("preloaded", "malformed_reset") else "missing_telemetry"
+                    self.assertEqual(scored["status"], expected)
+
     def test_mock_fixture_is_complete_deterministic_and_explicit(self):
         first = run_benchmark(FIXTURE)
         second = run_benchmark(FIXTURE)

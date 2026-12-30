@@ -204,7 +204,7 @@ def _acquire(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRes
 
 def _reset_event_ids(initial: dict[str, Any], field: str) -> set[str]:
     """Identify earlier observations when a reset includes the observer stream."""
-    if field not in initial:
+    if not isinstance(initial, dict) or field not in initial:
         return set()
     events = initial[field]
     label = f"initial_state.{field}"
@@ -223,7 +223,7 @@ def _reset_event_ids(initial: dict[str, Any], field: str) -> set[str]:
 
 
 def _observer_stream(state: dict[str, Any], field: str) -> list[Any] | None:
-    stream = state.get(field)
+    stream = state.get(field) if isinstance(state, dict) else None
     if stream is not None and not isinstance(stream, list):
         raise PredicateError(f"{field} must be an array")
     return stream
@@ -247,18 +247,12 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
         "initial_count": before,
         "final_count": after,
     }
-    if before is None or after is None:
-        return PredicateResult(False, "missing_observation", evidence)
-    if before != 0:
-        return PredicateResult(False, "craft_output_present_at_reset", evidence)
     crafts = _observer_stream(final, "observed_crafts")
-    if crafts is None:
-        return PredicateResult(False, "missing_observation", evidence)
     reset_ids = _reset_event_ids(initial, "observed_crafts")
     seen: set[str] = set()
     matching: list[str] = []
     crafted_count = 0
-    for index, event in enumerate(crafts):
+    for index, event in enumerate(crafts or []):
         label = f"observed_crafts[{index}]"
         if not isinstance(event, dict):
             raise PredicateError(f"{label} must be an object")
@@ -274,6 +268,12 @@ def _craft(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateResul
         if event_id not in reset_ids and key == (observer_id, actor, recipe, item):
             matching.append(event_id)
             crafted_count += event_count
+    if before is None or after is None:
+        return PredicateResult(False, "missing_observation", evidence)
+    if before != 0:
+        return PredicateResult(False, "craft_output_present_at_reset", evidence)
+    if crafts is None:
+        return PredicateResult(False, "missing_observation", evidence)
     evidence["matching_event_ids"] = sorted(matching)
     evidence["observed_crafted_count"] = crafted_count
     if crafted_count < count:
@@ -291,12 +291,10 @@ def _observed_transfer_count(
     item: str,
     observer_id: str,
 ) -> int | None:
-    if not isinstance(final, dict):
-        return None
     transfers = _observer_stream(final, "observed_transfers")
+    reset_ids = _reset_event_ids(initial, "observed_transfers")
     if transfers is None:
         return None
-    reset_ids = _reset_event_ids(initial, "observed_transfers")
     total = 0
     event_ids: set[str] = set()
     for index, value in enumerate(transfers):
@@ -330,6 +328,9 @@ def _handoff(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRes
     count = _count(goal)
     if donor == recipient:
         raise PredicateError("handoff donor and recipient must be distinct actors")
+    observed_count = _observed_transfer_count(
+        initial, final, donor, recipient, item, observer_id
+    )
     values = (
         _inventory_count(initial, donor, item),
         _inventory_count(initial, recipient, item),
@@ -358,9 +359,6 @@ def _handoff(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRes
                 "recipient_initial_count": recipient_before,
             },
         )
-    observed_count = _observed_transfer_count(
-        initial, final, donor, recipient, item, observer_id
-    )
     if observed_count is None:
         return PredicateResult(
             False,
@@ -408,19 +406,13 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
     max_latency = _positive_number(goal, "max_recovery_latency_ms", "goal")
     initial_state = _recovery_state(initial, actor)
     final_state = _recovery_state(final, actor)
-    if initial_state is None or final_state is None or not isinstance(final, dict):
-        return PredicateResult(False, "missing_observation", {"actor": actor})
-
     injections = _observer_stream(final, "observed_injections")
     attempts = _observer_stream(final, "observed_recovery_attempts")
-    if injections is None or attempts is None:
-        return PredicateResult(False, "missing_observation", {"actor": actor})
-
     reset_injections = _reset_event_ids(initial, "observed_injections")
     reset_attempts = _reset_event_ids(initial, "observed_recovery_attempts")
     injection_ids: set[str] = set()
     matching_injections: list[tuple[dict[str, Any], float]] = []
-    for index, value in enumerate(injections):
+    for index, value in enumerate(injections or []):
         if not isinstance(value, dict):
             raise PredicateError(f"observed_injections[{index}] must be an object")
         label = f"observed_injections[{index}]"
@@ -448,7 +440,7 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
     # attempt stream. Validate the records before returning an unscored result.
     attempt_ids: set[str] = set()
     linked_attempts: list[tuple[dict[str, Any], float, float]] = []
-    for index, value in enumerate(attempts):
+    for index, value in enumerate(attempts or []):
         if not isinstance(value, dict):
             raise PredicateError(f"observed_recovery_attempts[{index}] must be an object")
         label = f"observed_recovery_attempts[{index}]"
@@ -472,6 +464,8 @@ def _recovery(scenario: dict[str, Any], initial: Any, final: Any) -> PredicateRe
             if started_at < match[1]:
                 raise PredicateError(f"{label} starts before its linked injection")
             linked_attempts.append((value, started_at, finished_at))
+    if initial_state is None or final_state is None or injections is None or attempts is None:
+        return PredicateResult(False, "missing_observation", {"actor": actor})
     if match is None:
         return PredicateResult(
             False,
