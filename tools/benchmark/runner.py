@@ -381,21 +381,27 @@ def _condition_summary(
     }
 
 
-def _condition_seed_summary(
-    rows: list[dict[str, Any]], condition_id: str, seed: int
-) -> dict[str, Any]:
-    selected = [
-        row
-        for row in rows
-        if row["condition_id"] == condition_id and row["seed"] == seed
-    ]
-    completion = _completion_summary(Counter(row["status"] for row in selected))
-    return {
-        "condition_id": condition_id,
-        "seed": seed,
-        **completion,
-        "completion_uncertainty": _wilson(completion["completed"], completion["trials"]),
-    }
+def _condition_seed_summaries(
+    rows: list[dict[str, Any]], condition_ids: list[str], seeds: list[int]
+) -> list[dict[str, Any]]:
+    # Index recorded rows once rather than rescan the entire matrix for every
+    # condition/seed combination. Preserve manifest order and all statuses.
+    counts_by_pair: dict[tuple[str, int], Counter[str]] = {}
+    for row in rows:
+        pair = (row["condition_id"], row["seed"])
+        counts_by_pair.setdefault(pair, Counter())[row["status"]] += 1
+
+    summaries = []
+    for condition_id in condition_ids:
+        for seed in seeds:
+            completion = _completion_summary(counts_by_pair[(condition_id, seed)])
+            summaries.append({
+                "condition_id": condition_id,
+                "seed": seed,
+                **completion,
+                "completion_uncertainty": _wilson(completion["completed"], completion["trials"]),
+            })
+    return summaries
 
 
 def _condition_scenario_summaries(
@@ -654,11 +660,9 @@ def _summarize(rows: list[dict[str, Any]], experiment: LoadedExperiment) -> dict
         "conditions": [
             _condition_summary(rows, condition_id) for condition_id in condition_ids
         ],
-        "condition_seed": [
-            _condition_seed_summary(rows, condition_id, seed)
-            for condition_id in condition_ids
-            for seed in experiment.manifest["seeds"]
-        ],
+        "condition_seed": _condition_seed_summaries(
+            rows, condition_ids, experiment.manifest["seeds"]
+        ),
         "condition_scenario": _condition_scenario_summaries(
             rows, condition_ids, [scenario["id"] for scenario in experiment.scenarios["scenarios"]]
         ),

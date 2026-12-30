@@ -29,7 +29,7 @@
         },
         {
           "path": "tools/benchmark/runner.py",
-          "sha256": "8f0d55bae43a21f48d1cfd183d457b59718c44321a08cd31f3014a13b41a9079"
+          "sha256": "7b0acfae1b9806d89235ae2c00d68eeb80ebfa69deaefa56ac0b7ea496600cbc"
         }
       ],
       "kind": "content_sha256"

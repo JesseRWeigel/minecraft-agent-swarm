@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from tools.benchmark.runner import BenchmarkError, run_benchmark
+from tools.benchmark.runner import BenchmarkError, _condition_seed_summaries, run_benchmark
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -306,6 +306,37 @@ class RunnerTests(unittest.TestCase):
                     "lower": 0.25,
                     "upper": upper,
                 })
+
+    def test_seed_breakdown_indexes_complete_matrix_in_one_pass(self):
+        # A valid recorded matrix can have thousands of seed groups. Require
+        # bounded row visits rather than a flaky wall-clock timeout.
+        class CountedRows(list):
+            visits = 0
+
+            def __iter__(self):
+                for row in super().__iter__():
+                    self.visits += 1
+                    yield row
+
+        seeds = list(range(2048, 0, -1))
+        conditions = ["candidate", "baseline"]
+        rows = CountedRows([
+            {"condition_id": condition, "seed": seed, "status": status}
+            for condition in conditions for seed in seeds
+            for status in ("completed", "missing_telemetry", "failed")
+        ])
+        groups = _condition_seed_summaries(rows, conditions, seeds)
+        self.assertEqual(rows.visits, len(rows))
+        self.assertEqual([(row["condition_id"], row["seed"]) for row in groups],
+                         [(condition, seed) for condition in conditions for seed in seeds])
+        for group in groups:
+            self.assertEqual(group["status_counts"], {
+                "completed": 1, "failed": 1, "missing_telemetry": 1,
+            })
+            self.assertEqual(group["scored_completion_rate"], 0.5)
+            self.assertEqual(group["unscored_completion_sensitivity"], {
+                "lower": 0.333333, "upper": 0.666667,
+            })
 
     def test_condition_and_seed_totals_show_scored_coverage_from_trial_statuses(self):
         report = run_benchmark(FIXTURE)
