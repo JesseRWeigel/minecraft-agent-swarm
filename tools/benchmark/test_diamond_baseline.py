@@ -258,3 +258,41 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(trial.witness.status, "missing_telemetry")
         self.assertEqual(trial.steps, 0)
         self.assertEqual(sim.actions, [])
+
+    def test_policy_observation_fault_stops_without_crashing_or_credit(self):
+        class PolicyFault(Corridor):
+            def __init__(self, field, value, *, on_return):
+                super().__init__()
+                self.field, self.value, self.on_return = field, value, on_return
+
+            def observe(self):
+                sample = super().observe()
+                if ((not self.on_return and len(self.actions) == 1)
+                        or (self.on_return and self.index == 2 and self.inventory.get("diamond"))):
+                    if self.value is None:
+                        sample.pop(self.field)
+                    else:
+                        sample[self.field] = self.value
+                return sample
+
+        for field, value, on_return in (
+            ("reachable", None, False),
+            ("reachable", ["oak_log"], False),
+            ("can_place", 1, False),
+            ("table", "yes", False),
+            ("furnace", {}, False),
+            ("diamond_ore", "false", False),
+            ("dropped_diamond", [], False),
+            ("legal_moves", None, True),
+            ("legal_moves", [(100, 64, 0)], True),
+            ("legal_moves", [(True, 64, 0)], True),
+        ):
+            with self.subTest(field=field, value=value, on_return=on_return):
+                sim = PolicyFault(field, value, on_return=on_return)
+                trial = run(sim)
+                self.assertEqual(trial.reason, "invalid_observation")
+                self.assertEqual(trial.witness.status, "missing_telemetry")
+                self.assertEqual(trial.steps, len(sim.actions))
+                self.assertEqual(trial.witness.milestones, ())
+                if on_return:
+                    self.assertEqual(trial.events[-1]["kind"], "pickup_diamond")
