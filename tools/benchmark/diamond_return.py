@@ -31,6 +31,16 @@ def _distance_components(origin, position):
     return tuple(abs(a - b) for a, b in zip(origin, position))
 
 
+def valid_snapshot(snapshot, spawn_xyz):
+    """Core witness fields must be complete at every observation boundary."""
+    return (isinstance(snapshot, dict)
+            and isinstance(snapshot.get("inventory"), dict)
+            and all(isinstance(k, str) and _int_at_least(v, 0)
+                    for k, v in snapshot["inventory"].items())
+            and isinstance(snapshot.get("dimension"), str)
+            and _distance_components(spawn_xyz, snapshot.get("pos")) is not None)
+
+
 def verify(initial, final, events, *, complete, spawn_xyz, actor, steps):
     """Verify a whole-run witness in server event order, not agent-provided order.
 
@@ -41,15 +51,9 @@ def verify(initial, final, events, *, complete, spawn_xyz, actor, steps):
     """
     if (complete is not True or not _int_at_least(steps, 0)
             or not isinstance(actor, str) or not actor
-            or not all(isinstance(s, dict) for s in (initial, final))
+            or not all(valid_snapshot(s, spawn_xyz) for s in (initial, final))
             or not isinstance(events, list)):
         return WitnessResult("missing_telemetry")
-    for snapshot in (initial, final):
-        if (not isinstance(snapshot.get("inventory"), dict)
-                or not all(_int_at_least(v, 0) for v in snapshot["inventory"].values())
-                or not isinstance(snapshot.get("dimension"), str)
-                or _distance_components(spawn_xyz, snapshot.get("pos")) is None):
-            return WitnessResult("missing_telemetry")
 
     if (initial["dimension"] != DIMENSION or initial["pos"] != spawn_xyz
             or any(initial["inventory"].values())):

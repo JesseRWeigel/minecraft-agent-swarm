@@ -107,6 +107,10 @@ class DiamondReturnTests(unittest.TestCase):
         self.events[1]["count"] = True
         self.check("missing_telemetry")
 
+    def test_inventory_item_names_must_be_strings(self):
+        self.final["inventory"][None] = 0
+        self.check("missing_telemetry")
+
     def test_malformed_events_after_apparent_success_never_pass(self):
         self.events.append(event(7, "craft", recipe=None))
         self.steps = 7

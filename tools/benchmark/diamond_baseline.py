@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from .diamond_navigation import Navigator
 from .diamond_recipe import decide_recipe
-from .diamond_return import WitnessResult, verify
+from .diamond_return import WitnessResult, valid_snapshot, verify
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,8 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
 
     def observe():
         sample = runtime.observe()
+        if not valid_snapshot(sample, spawn_xyz):
+            return None
         return {**sample, "inventory": dict(sample["inventory"])}
 
     initial = sample = terminal = observe()
@@ -108,6 +110,9 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
         # represents the terminal state. A rejected action may still advance
         # the environment (for example, displacement or inventory loss).
         after = terminal = observe()
+        if after is None:
+            reason = "invalid_observation"
+            break
         if not isinstance(effect, Effect) or type(effect.accepted) is not bool:
             reason = "invalid_action_receipt"
             break
@@ -146,9 +151,9 @@ def run_simulation(runtime, *, actor, spawn_xyz, action_limit, move_limit, desce
             emit("pickup_diamond", ore_seq=ore_seq)
         sample = after
 
-    # A malformed/missing receipt makes the action ledger incomplete even
+    # A malformed observation or receipt makes the action ledger incomplete even
     # when the last observed position and inventory satisfy the goal.
-    witness = verify(initial, terminal, events, complete=reason != "invalid_action_receipt",
+    witness = verify(initial, terminal, events, complete=reason not in {"invalid_action_receipt", "invalid_observation"},
                      spawn_xyz=spawn_xyz, actor=actor, steps=steps)
     # The verifier's arrival radius is a scoring rule, not a controller
     # disposition; distinguish the planned return from other stops explicitly.
