@@ -382,6 +382,87 @@ esac
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('DELTA_ACTIONS=0 DELTA_DEPOSITS=0 DELTA_DEATHS=0', result.stdout)
 
+    def test_health_preserves_baseline_on_regressed_same_session_counters(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 800;;
+  *etime*) echo 00:13:20;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB 0 0 localhost:40000 localhost:25565 users:(node,pid=1)"; done')
+        self.env['TMPDIR'] = str(self.root)
+        sessions = self.root / 'logs/sessions'
+        sessions.mkdir(parents=True)
+        session = sessions / 'test.json'
+        self.fake('date', 'echo 10000')
+        original = {
+            'Atlas': {'actions': 80, 'successes': 60, 'deaths': 4,
+                      'deposits': 6, 'itemsDeposited': 40},
+            'Flora': {'actions': 20, 'successes': 10, 'deaths': 1,
+                      'deposits': 2, 'itemsDeposited': 20},
+        }
+
+        def write_bots(bots, path=session):
+            path.write_text(json.dumps({'perBot': bots, 'milestones': []}))
+
+        write_bots(original)
+        self.assertEqual(self.run_script('swarm-health.sh').returncode, 0)
+        cache = self.root / 'swarm-health-prev.txt'
+        before = cache.read_bytes()
+        self.fake('date', 'echo 10300')
+        for field in ('actions', 'deaths', 'deposits', 'itemsDeposited'):
+            with self.subTest(field=field):
+                changed = {bot: stats.copy() for bot, stats in original.items()}
+                changed['Atlas'][field] -= 1
+                write_bots(changed)
+                result = self.run_script('swarm-health.sh')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('session_counters_regressed', result.stdout)
+                self.assertNotIn('DELTA_ACTIONS=', result.stdout)
+                self.assertEqual(cache.read_bytes(), before)
+        # Totals can increase even when a single bot's death history regresses.
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                changed = {bot: stats.copy() for bot, stats in original.items()}
+                changed['Atlas']['deaths'] += 8
+                if remove:
+                    changed['Atlas']['actions'] += 30
+                    changed['Atlas']['deposits'] += 3
+                    changed['Atlas']['itemsDeposited'] += 30
+                    del changed['Flora']
+                else:
+                    changed['Flora']['deaths'] = 0
+                write_bots(changed)
+                result = self.run_script('swarm-health.sh')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('session_counters_regressed', result.stdout)
+                self.assertEqual(cache.read_bytes(), before)
+        # A later valid snapshot compares with the original, not a bad sample.
+        self.fake('date', 'echo 13600')
+        changed = {bot: stats.copy() for bot, stats in original.items()}
+        changed['Atlas']['actions'] += 20
+        changed['Mason'] = {'actions': 0, 'successes': 0, 'deaths': 0,
+                            'deposits': 0, 'itemsDeposited': 0}
+        self.fake('node', '''
+[[ "$4" == 'Atlas:4,Flora:1' && "$5" == 'Atlas:4,Flora:1,Mason:0' && "$6" == 3600 ]] || exit 2
+echo 'WORST_BOT_DEATHS_PER_HR=Atlas:0'
+''')
+        write_bots(changed)
+        recovered = self.run_script('swarm-health.sh')
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn('DELTA_ACTIONS=20 DELTA_DEPOSITS=0 DELTA_DEATHS=0', recovered.stdout)
+        # A genuinely new session is permitted to begin with zero counters.
+        session.unlink()
+        write_bots({}, sessions / 'new.json')
+        restarted = self.run_script('swarm-health.sh')
+        self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr)
+        self.assertNotIn('DELTA_ACTIONS=', restarted.stdout)
+        self.assertIn('PREV_SESSION="new"', cache.read_text())
+
     def test_health_rejects_malformed_previous_sample_and_recovers(self):
         self.fake('ps', """
 case "$*" in

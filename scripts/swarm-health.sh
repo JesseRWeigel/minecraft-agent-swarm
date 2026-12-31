@@ -379,6 +379,37 @@ PY_SAMPLE
     exit 1
   fi
   if [[ "$PREV_SESSION" == "$SESSION_ID" && -n "$PREV_DEPOSITS" && -n "$PREV_ACTIONS" ]]; then
+    # These counters belong to one scoreboard session and only increase.
+    # A stale/restored snapshot is not evidence of calmer activity; keep the
+    # last good baseline instead of publishing negative deltas and counting
+    # the same actions/deaths twice when the newer snapshot reappears.
+    REGRESSED=0
+    if (( SESSION_ACTIONS < PREV_ACTIONS || DEPOSITS < PREV_DEPOSITS ||
+          DEATHS < PREV_DEATHS || ITEMS_NOW < PREV_ITEMS )); then
+      REGRESSED=1
+    fi
+    # Increasing totals can still conceal a missing bot or its counter
+    # resetting. Both lists have validated names and non-negative counters.
+    declare -A current_bot_deaths=()
+    IFS=',' read -r -a current_entries <<< "${DEATHS_BY_BOT:-}"
+    for entry in "${current_entries[@]}"; do
+      current_bot_deaths["${entry%:*}"]="${entry##*:}"
+    done
+    IFS=',' read -r -a previous_entries <<< "$PREV_DEATHS_BY_BOT"
+    for entry in "${previous_entries[@]}"; do
+      bot_name=${entry%:*}
+      if [[ -z "${current_bot_deaths[$bot_name]+present}" ]] ||
+         (( current_bot_deaths[$bot_name] < ${entry##*:} )); then
+        REGRESSED=1
+        break
+      fi
+    done
+    if (( REGRESSED )); then
+      echo "SESSION_DELTA=unavailable"
+      ALERTS+=("session_counters_regressed")
+      echo "ALERTS=$(IFS=,; echo "${ALERTS[*]}")"
+      exit 1
+    fi
     ACTION_DELTA=$(( SESSION_ACTIONS - PREV_ACTIONS ))
     DEPOSIT_DELTA=$(( DEPOSITS - PREV_DEPOSITS ))
     DEATH_DELTA=$(( DEATHS - PREV_DEATHS ))
