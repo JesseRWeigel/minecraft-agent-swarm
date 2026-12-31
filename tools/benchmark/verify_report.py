@@ -115,7 +115,20 @@ def _markdown_summary(digest: str, report: dict) -> str:
     lines.extend(["", "Deltas are percentage-point differences on the planned denominator. "
         "Unscored sensitivity is not a confidence interval. Seed-cluster intervals "
         "are descriptive, especially with few seeds; matching recorded starts do not prove "
-        "equal world resets.", "", "## Scenario breakdown", "",
+        "equal world resets.", "", "## Joint outcomes (matching recorded start + both scored)", "",
+        "| Candidate | Both complete | Candidate only complete | Baseline only complete | Neither complete |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ])
+    for pair in summary["paired_comparisons"]:
+        counts = pair["matching_start_scored_pair_outcomes"]
+        lines.append(
+            f"| {pair['candidate_condition']} | {counts['both_completed']} | "
+            f"{counts['candidate_only_completed']} | {counts['baseline_only_completed']} | "
+            f"{counts['neither_completed']} |"
+        )
+    lines.extend(["", "These counts exclude pairs with unscored outcomes or "
+        "different/unavailable recorded starts; zero eligible pairs means no observed comparison.",
+        "", "## Scenario breakdown", "",
         "| Scenario | Condition | Completed/planned | Scored/planned |",
         "| --- | --- | ---: | ---: |",
     ])

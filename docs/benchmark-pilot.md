@@ -152,6 +152,17 @@ starts among every planned pair. The separate
 scored and matching recorded actor state; `matching_start_scored_pairs` gives
 its denominator (the delta is null when no pair qualifies). This exposes, for
 example, a candidate that was already closer to an inventory goal at reset.
+The `scored_pair_outcomes` counts distinguish both completed, candidate-only
+completed, baseline-only completed, and neither completed; they exclude pairs
+where either outcome is unscored. The analogous
+`matching_start_scored_pair_outcomes` counts further exclude different or
+unavailable recorded starting actor states. These four-cell counts sum to
+their respective eligible denominators, and are zero when none qualify. The
+verified Markdown summary displays the latter counts so a reader can distinguish
+observed improvements from observed regressions and shared failures. The original
+planned wins/losses/ties remain unchanged and can include unscored observations
+as noncompletions; they are not equivalent to observed joint outcomes.
+
 These additional diagnostics leave the planned comparison and all individual
 scores intact. Matching recorded state is not proof of a complete or equal
 world reset, identical memory or other unrecorded conditions, or a causal effect.

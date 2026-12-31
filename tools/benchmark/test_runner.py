@@ -204,6 +204,65 @@ runpy.run_module("tools.benchmark.runner", run_name="__main__")
             self.assertEqual(comparison["scored_pair_completion_delta"],
                              round(sum(scored_deltas) / len(scored_deltas), 6))
 
+    def test_scored_pair_outcomes_do_not_count_unknowns_as_ties(self):
+        report = run_benchmark(FIXTURE)
+        scored = {"completed", "failed", "timed_out"}
+        rows = {(r["scenario_id"], r["seed"], r["condition_id"]): r
+                for r in report["runs"]}
+        for pair in report["summary"]["paired_comparisons"]:
+            expected = dict.fromkeys(("both_completed", "candidate_only_completed",
+                                      "baseline_only_completed", "neither_completed"), 0)
+            matched = dict(expected)
+            for (scenario, seed, condition), before in rows.items():
+                if condition != pair["baseline_condition"]:
+                    continue
+                after = rows[scenario, seed, pair["candidate_condition"]]
+                if before["status"] not in scored or after["status"] not in scored:
+                    continue
+                category = {
+                    (True, True): "both_completed",
+                    (False, True): "candidate_only_completed",
+                    (True, False): "baseline_only_completed",
+                    (False, False): "neither_completed",
+                }[before["status"] == "completed", after["status"] == "completed"]
+                expected[category] += 1
+                start = before["recorded_actor_start_sha256"]
+                if start is not None and start == after["recorded_actor_start_sha256"]:
+                    matched[category] += 1
+            self.assertEqual(pair["scored_pair_outcomes"], expected)
+            self.assertEqual(pair["matching_start_scored_pair_outcomes"], matched)
+            self.assertEqual(sum(expected.values()), pair["pair_coverage"]["both_scored"])
+            self.assertEqual(sum(matched.values()), pair["matching_start_scored_pairs"])
+            self.assertLess(sum(expected.values()), pair["pair_count"])
+
+    def test_cli_joint_outcomes_exclude_scored_pairs_with_unequal_starts(self):
+        original = next(p for p in run_benchmark(FIXTURE)["summary"]["paired_comparisons"]
+                        if p["candidate_condition"] == "coordination")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.copy_fixture(root)
+            path = root / "observations.json"
+            observations = json.loads(path.read_text())
+            run = next(r for r in observations["runs"]
+                       if r["run_id"] == "acquire-coordination-22")
+            run["initial_state"]["actors"]["atlas"]["inventory"]["oak_log"] = 1
+            self.write_json(path, observations)
+            self.rehash_observations(root)
+            output = root / "report.json"
+            result = subprocess.run([
+                sys.executable, "-m", "tools.benchmark.runner", "run",
+                "--manifest", str(root / "experiment.json"), "--output", str(output),
+            ], cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pair = next(p for p in json.loads(output.read_text())["summary"]["paired_comparisons"]
+                        if p["candidate_condition"] == "coordination")
+            self.assertEqual(pair["scored_pair_outcomes"], original["scored_pair_outcomes"])
+            expected = dict(original["matching_start_scored_pair_outcomes"])
+            expected["both_completed"] -= 1
+            self.assertEqual(pair["matching_start_scored_pair_outcomes"], expected)
+            self.assertEqual(pair["matching_start_scored_pairs"],
+                             original["matching_start_scored_pairs"] - 1)
+
     def test_cli_matched_resource_comparison_excludes_unmatched_and_missing_values(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -342,6 +401,10 @@ runpy.run_module("tools.benchmark.runner", run_name="__main__")
                 "neither_scored": 4,
             })
             self.assertIsNone(comparison["scored_pair_completion_delta"])
+            empty = dict.fromkeys(("both_completed", "candidate_only_completed",
+                                   "baseline_only_completed", "neither_completed"), 0)
+            self.assertEqual(comparison["scored_pair_outcomes"], empty)
+            self.assertEqual(comparison["matching_start_scored_pair_outcomes"], empty)
             resources = comparison["matching_start_resource_comparison"]
             for group in resources.values():
                 self.assertEqual(group["eligible_pairs"], 0)
