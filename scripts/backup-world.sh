@@ -6,8 +6,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.." || exit 1
 source scripts/ops-mode.sh
-# Record validated mode at backup start; do not fabricate live provenance.
-mode=$(ops_mode)
+# Capture mode and trial from one validated snapshot at backup start; a
+# later transition must not relabel the intervention as belonging to another trial.
+context=$(ops_context)
+mode=$(jq -r '.mode' <<< "$context")
+trial=$(jq -c '.trial' <<< "$context")
 mkdir -p backups
 # Two backups must never manage the same autosave pause independently.
 # Lock the stable backup directory, not an archive that may not exist yet.
@@ -104,8 +107,8 @@ if ! manifest_record "$ts" "$(basename "$out")" "$size" "$sha" "$git_head" "$lab
   echo "ERROR: Verified archive published at $out but manifest append failed; reconcile before retrying." >&2
   exit 1
 fi
-record=$(jq -nc --arg operator "${OPS_BY:-Claude (operator)}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg f "$(basename "$out")" --arg l "$label" --arg m "$mode" --arg s "$sha" \
-  '{ts_utc:$ts,kind:"backup",reason:("world backup ("+$l+")"),changes:[("backups/"+$f)],sha256:$s,study_mode:$m,by:$operator,trial_validity:null}')
+record=$(jq -nc --arg operator "${OPS_BY:-Claude (operator)}" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg f "$(basename "$out")" --arg l "$label" --arg m "$mode" --argjson t "$trial" --arg s "$sha" \
+  '{ts_utc:$ts,kind:"backup",reason:("world backup ("+$l+")"),changes:[("backups/"+$f)],sha256:$s,study_mode:$m,trial:$t,by:$operator,trial_validity:null}')
 if ! ops_append_ledger ops/interventions.jsonl "$record"; then
   echo "ERROR: Verified archive published at $out but intervention ledger append failed; reconcile before retrying." >&2
   exit 1

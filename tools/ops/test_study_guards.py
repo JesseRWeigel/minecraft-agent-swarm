@@ -688,7 +688,9 @@ exec {real_jq} "$@"
     def test_valid_evaluation_backup_records_archive_and_mode(self):
         self.state('evaluation', 'trial-valid')
         self.fake('node', 'echo "$*" >> rcon-calls; exit 0')
-        self.fake('sleep', 'exit 0')
+        # Emulate a mode change while an archive is being created. Provenance
+        # must remain the single snapshot captured at backup start.
+        self.fake('sleep', """printf '%s\n' '{"mode":"live","trial":null}' > ops/state.json""")
         server = self.root / 'server'
         for dimension in ['ai-world', 'ai-world_nether', 'ai-world_the_end']:
             folder = server / dimension
@@ -721,6 +723,8 @@ exec {real_jq} "$@"
             self.assertIn(dimension + '/level.dat', contents)
         ledger = json.loads((self.root / 'ops/interventions.jsonl').read_text())
         self.assertEqual(ledger['study_mode'], 'evaluation')
+        self.assertEqual(ledger['trial'], 'trial-valid')
+        self.assertEqual(json.loads((self.root / 'ops/state.json').read_text())['mode'], 'live')
         self.assertEqual(ledger['sha256'], fields[3])
         self.assertIn('save-on', (self.root / 'rcon-calls').read_text())
 
