@@ -25,7 +25,9 @@ for path in "${sources[@]}"; do
 done
 mkdir -p logs/bot-runs
 # Preserve regular-file timestamps, without recursively copying directories,
-# links, devices or special files. This is not an atomic source snapshot.
-rsync -t -- "${sources[@]}" logs/bot-runs/
+# links, devices or special files. Compare contents, not just size and mtime:
+# restarts or log rewrites can produce different bytes with identical metadata.
+# This is not an atomic source snapshot.
+rsync -tc -- "${sources[@]}" logs/bot-runs/
 n=$(ls logs/bot-runs | wc -l); sz=$(du -sh logs/bot-runs | cut -f1)
 echo "PRESERVED_RUN_LOGS=$n SIZE=$sz"
