@@ -51,6 +51,21 @@ class PreserveLogsTests(unittest.TestCase):
         self.assertEqual((self.root / 'logs/bot-runs/bot-run-1.log').read_bytes(), b'new evidence')
         self.assertEqual(self.saved.read_bytes(), b'previous evidence')
 
+    def test_content_change_with_same_size_and_timestamp_is_transferred(self):
+        source = self.root / 'source/bot-run-old.log'
+        source.write_bytes(b'changed! evidence')
+        self.assertEqual(len(source.read_bytes()), len(self.saved.read_bytes()))
+        timestamp = 1700000000
+        for path in (source, self.saved):
+            os.utime(path, (timestamp, timestamp))
+        # Model rsync's default size + mtime shortcut. The production
+        # entrypoint must request checksum comparison even for equal metadata.
+        result = self.run_script(
+            'case "$1" in -tc|-ct) shift 2; cp -p -- "$@";; '
+            '*) exit 0;; esac')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved.read_bytes(), source.read_bytes())
+
     def test_symlink_source_rejected_before_transfer(self):
         outside = self.root / 'outside.txt'
         outside.write_bytes(b'not a run log')
@@ -93,3 +108,19 @@ class PreserveLogsTests(unittest.TestCase):
         self.assertIn('PRESERVED_RUN_LOGS=2', result.stdout)
         self.assertEqual((self.root / 'logs/bot-runs/bot-run-2.log').read_bytes(), evidence)
         self.assertEqual(self.saved.read_bytes(), b'previous evidence')
+
+    @unittest.skipUnless(shutil.which('rsync') or os.environ.get('GITHUB_ACTIONS') == 'true',
+                         'requires rsync')
+    def test_real_rsync_updates_same_size_and_timestamp(self):
+        source = self.root / 'source/bot-run-old.log'
+        source.write_bytes(b'changed evidence!')
+        self.saved.write_bytes(b'original evidence')
+        self.assertEqual(source.stat().st_size, self.saved.stat().st_size)
+        timestamp = 1700000000
+        for path in (source, self.saved):
+            os.utime(path, (timestamp, timestamp))
+        result = subprocess.run(['bash', str(self.root / 'scripts/preserve-logs.sh')],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved.read_bytes(), source.read_bytes())
+        self.assertEqual(self.saved.stat().st_mtime, timestamp)
