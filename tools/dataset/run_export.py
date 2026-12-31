@@ -223,8 +223,20 @@ def _extract_evidence_refs(value) -> tuple[list[str], list[str]]:
 
 
 def _audit_events(db: sqlite3.Connection, event_file: Path, run_id: str) -> tuple[int, int, tuple[int, int, int, str]]:
+    highest_sequence = 0
+
     def accepted(event, offset):
+        nonlocal highest_sequence
         event_id = event.get("eventId")
+        # A recorder increments its sequence for each event in a run. Preserve
+        # physical order and all accepted events, but report collisions or
+        # backwards jumps for review. A gap alone need not imply missing data.
+        sequence = event["sequence"]
+        if sequence <= highest_sequence:
+            _finding(db, "non_increasing_event_sequence", event_id=event_id,
+                     sequence=sequence, previous_highest_sequence=highest_sequence,
+                     offset=offset)
+        highest_sequence = max(highest_sequence, sequence)
         if not isinstance(event_id, str) or not event_id:
             _finding(db, "invalid_event_id", sequence=event.get("sequence"))
         else:

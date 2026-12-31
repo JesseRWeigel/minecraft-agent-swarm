@@ -339,6 +339,28 @@ class RunExportTests(unittest.TestCase):
         self.assertEqual(len(corrupt_entries), 1)
         self.assertNotEqual(corrupt_entries[0]["sha256"], corrupt_entries[0]["expected_sha256"])
 
+    def test_cli_audits_non_increasing_event_sequence_without_discarding_events(self):
+        for i, sequence in enumerate((1, 4, 4, 2, 7)):
+            self.add_event("observation", event_id=f"event-{i}")
+            self.events[-1]["sequence"] = sequence
+        original = self.write_events()
+        output = self.base / "export"
+        command = [
+            sys.executable, str(Path(run_export.__file__).resolve()), "export",
+            "--event-file", str(self.event_file), "--payload-root", str(self.payload_root),
+            "--output-root", str(output), "--run-id", RUN_ID, "--scope", "closed_run",
+            "--closure-kind", "offline_snapshot", "--closure-reference", "cli-test-fixture",
+            "--asserted-by", "test-operator",
+        ]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exported = json.loads(result.stdout)
+        self.assertEqual(exported["totals"]["events"], 5)
+        self.assertEqual(exported["audit"]["by_kind"].get("non_increasing_event_sequence"), 2)
+        self.assertEqual((output / "files" / "events" / self.event_file.name).read_bytes(), original)
+        self.assertEqual(self.event_file.read_bytes(), original)
+        verify_manifest(output / "manifest.json")
+
     def test_audits_incomplete_tail_duplicate_ids_and_unmatched_action_and_request(self):
         self.add_event("action_started", event_id="duplicate", action_id="action-a")
         self.add_event("action_started", event_id="duplicate", action_id="action-a")
