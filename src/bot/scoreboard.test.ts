@@ -22,7 +22,7 @@ test("periodic scoreboard retains the last complete snapshot and retries failed 
   recordAction("Atlas", "mine", "Done", true);
 
   const write = fs.writeFileSync;
-  const fault = t.mock.method(fs, "writeFileSync", (file) => {
+  const fault = t.mock.method(fs, "writeFileSync", (file: Parameters<typeof write>[0]) => {
     write(file, '{"partial":');
     throw new Error("synthetic write failure");
   });
