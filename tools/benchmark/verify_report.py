@@ -153,13 +153,16 @@ def _review_queue(digest: str, report: dict) -> dict:
         (row["scenario_id"], row["seed"], row["condition_id"]): row
         for row in runs
     }
+    # Group baseline rows once: a wide model matrix must not rescan
+    # every candidate's records for each comparison.
+    by_condition: dict[str, list[dict]] = {}
+    for row in runs:
+        by_condition.setdefault(row["condition_id"], []).append(row)
     gaps = []
     for comparison in report["summary"]["paired_comparisons"]:
         baseline = comparison["baseline_condition"]
         candidate = comparison["candidate_condition"]
-        for before in runs:
-            if before["condition_id"] != baseline:
-                continue
+        for before in by_condition[baseline]:
             after = by_key[(before["scenario_id"], before["seed"], candidate)]
             old = before["recorded_actor_start_sha256"]
             new = after["recorded_actor_start_sha256"]
