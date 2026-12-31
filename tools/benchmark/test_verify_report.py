@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from tools.benchmark.runner import BenchmarkError
-from tools.benchmark.verify_report import verify_report
+from tools.benchmark.verify_report import _review_queue, verify_report
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -126,6 +126,35 @@ class VerifyReportCliTests(unittest.TestCase):
         result = self.run_module("verify_report", *args)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_review_queue_does_not_rescan_all_candidates_for_each_pair(self):
+        # Scale the frozen report to many conditions without live workloads.
+        report = json.loads(self.original)
+        baseline = [r for r in report["runs"] if r["condition_id"] == "baseline"]
+        rows = list(baseline)
+        comparisons = []
+        for index in range(64):
+            condition = f"candidate-{index}"
+            comparisons.append({"baseline_condition": "baseline",
+                                "candidate_condition": condition})
+            for row in baseline:
+                rows.append({**row, "condition_id": condition,
+                             "run_id": f'{condition}-{row["run_id"]}',
+                             "recorded_actor_start_sha256": "a" * 64})
+        class CountingRows(list):
+            visits = 0
+            def __iter__(self):
+                for row in super().__iter__():
+                    self.visits += 1
+                    yield row
+
+        report["runs"] = counted = CountingRows(rows)
+        report["summary"]["paired_comparisons"] = comparisons
+        queue = _review_queue("digest", report)
+        self.assertEqual(len(queue["start_evidence_gaps"]), len(baseline) * 64)
+        self.assertEqual(queue["start_evidence_gaps"][0]["candidate_condition"], "candidate-0")
+        self.assertEqual(queue["start_evidence_gaps"][-1]["candidate_condition"], "candidate-63")
+        self.assertLessEqual(counted.visits, len(rows) * 3)
 
     def test_review_queue_distinguishes_missing_start_from_equal_start(self):
         observation = self.bundle / "observations.json"
