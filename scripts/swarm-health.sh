@@ -51,11 +51,18 @@ echo "RSS_MB=$RSS_MB"
 # Heap trend from the in-process watchdog. RSS alone missed an OOM crash: the
 # hourly check read 875MB and the heap hit Node's ~4GB ceiling twelve minutes
 # later. The last few samples show direction, which a single reading cannot.
-LOG_PEEK=$(readlink "/proc/$WORKER/fd/1" 2>/dev/null)
-if [[ -n "$LOG_PEEK" && -r "$LOG_PEEK" ]]; then
-  HEAP_TREND=$(grep -oE "\[Heap\] used=[0-9]+MB" "$LOG_PEEK" 2>/dev/null | tail -3 | grep -oE "[0-9]+" | tr '\n' ' ')
+# Stdout may be redirected to a named pipe or device, or its former
+# path may now identify a directory.
+# Never pass a non-regular target to grep: a named pipe with no writer blocks
+# the whole hourly monitor. Use the same resolved path for both probes.
+LOG=$(readlink "/proc/$WORKER/fd/1" 2>/dev/null)
+if [[ -n "$LOG" && -e "$LOG" && ! -f "$LOG" ]]; then
+  ALERTS+=("worker_log_not_regular")
+fi
+if [[ -n "$LOG" && -f "$LOG" && -r "$LOG" ]]; then
+  HEAP_TREND=$(grep -oE "\[Heap\] used=[0-9]+MB" "$LOG" 2>/dev/null | tail -3 | grep -oE "[0-9]+" | tr '\n' ' ')
   [[ -n "$HEAP_TREND" ]] && echo "HEAP_TREND_MB=${HEAP_TREND% }"
-  HEAP_LAST=$(grep -oE "\[Heap\] used=[0-9]+MB" "$LOG_PEEK" 2>/dev/null | tail -1 | grep -oE "[0-9]+")
+  HEAP_LAST=$(grep -oE "\[Heap\] used=[0-9]+MB" "$LOG" 2>/dev/null | tail -1 | grep -oE "[0-9]+")
   # 3GB of a ~4GB ceiling leaves roughly one sampling interval to react.
   [[ -n "$HEAP_LAST" ]] && (( HEAP_LAST > 3000 )) && ALERTS+=("heap_near_limit_${HEAP_LAST}mb")
 fi
@@ -116,9 +123,7 @@ fi
 # ── Log-derived activity ───────────────────────────────────────────────────
 # The worker's stdout is redirected to a task output file; read it off fd 1
 # rather than guessing the path.
-LOG=$(readlink "/proc/$WORKER/fd/1" 2>/dev/null)
-
-if [[ -n "$LOG" && -r "$LOG" ]]; then
+if [[ -n "$LOG" && -f "$LOG" && -r "$LOG" ]]; then
   # grep -c prints 0 AND exits 1 on no matches, so `|| echo 0` would emit two
   # lines and break the arithmetic below. Default the empty case instead.
   count() {

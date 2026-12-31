@@ -246,6 +246,41 @@ esac
                 self.assertNotIn('BOTS_STILL_CONNECTING=', result.stdout)
                 self.assertNotIn('ALERTS=none', result.stdout)
 
+    def test_health_nonregular_stdout_does_not_stall_or_claim_healthy(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 60;;
+  *etime*) echo 00:01:00;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('ss', 'echo "State Recv-Q Send-Q Local Peer Process"')
+        for kind in ('fifo', 'directory', 'file'):
+            with self.subTest(kind=kind):
+                log = self.root / kind
+                if kind == 'fifo':
+                    os.mkfifo(log)
+                elif kind == 'directory':
+                    log.mkdir()
+                else:
+                    log.write_text('[Heap] used=3100MB\n[Brain] Result: ok\n')
+                self.fake('readlink', f'echo "{log}"')
+                result = subprocess.run(
+                    ['timeout', '2', 'bash', str(self.root / 'scripts/swarm-health.sh')],
+                    cwd=self.root, env=self.env, capture_output=True, text=True, timeout=5)
+                if kind == 'file':
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('CYCLES=1', result.stdout)
+                    self.assertIn('heap_near_limit_3100mb', result.stdout)
+                    log.unlink()
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('CYCLES=unavailable', result.stdout)
+                    self.assertIn('worker_log_not_regular', result.stdout)
+                    log.rmdir() if kind == 'directory' else log.unlink()
+
     def test_health_counts_only_exact_worker_pid_and_minecraft_port(self):
         self.fake('ps', """
 case "$*" in
