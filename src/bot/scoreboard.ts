@@ -142,12 +142,22 @@ export function checkInventoryMilestones(bot: Bot, botName: string): void {
 
 function save(): void {
   if (!dirty) return;
-  dirty = false;
   stats.durationSec = Math.round((Date.now() - SESSION_START) / 1000);
   try {
     const dir = path.resolve("logs", "sessions");
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${stats.sessionId}.json`), JSON.stringify(stats, null, 2));
+    // Write on the same filesystem and publish only a complete snapshot.
+    // Use a unique hidden directory so readers globbing *.json never see
+    // unfinished writes and separate process instances cannot share a temp.
+    const staging = fs.mkdtempSync(path.join(dir, ".scoreboard-"));
+    try {
+      const temporary = path.join(staging, "snapshot.json");
+      fs.writeFileSync(temporary, JSON.stringify(stats, null, 2));
+      fs.renameSync(temporary, path.join(dir, `${stats.sessionId}.json`));
+      dirty = false;
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+    }
   } catch (err) {
     console.error("[Scoreboard] Save failed:", err);
   }
