@@ -63,8 +63,15 @@ fi
 # A short uptime means the swarm restarted since the last check. The OOM crash
 # was only noticed because a background task reported exit 134; the health check
 # itself would have called a freshly respawned swarm healthy.
-UPTIME_RAW=$(ps -o etimes= -p "$WORKER" | tr -d ' ')
-if [[ -n "${PREV_UPTIME_SEEN:-}" ]]; then :; fi
+# The numeric uptime controls every startup-grace and rate check below.
+# Empty output is treated as zero by bash arithmetic; a vanished process
+# could otherwise look like a newly started, healthy swarm with no bots.
+if ! UPTIME_RAW=$(ps -o etimes= -p "$WORKER" | tr -d ' ') ||
+   [[ ! "$UPTIME_RAW" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+  echo "UPTIME_SECONDS=unavailable"
+  echo "ALERTS=worker_uptime_unavailable"
+  exit 1
+fi
 (( UPTIME_RAW < 900 )) && echo "RECENTLY_RESTARTED=yes (${UPTIME_RAW}s)"
 
 # ── Minecraft server ───────────────────────────────────────────────────────
