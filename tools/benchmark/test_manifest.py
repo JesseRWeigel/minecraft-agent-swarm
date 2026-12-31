@@ -282,6 +282,53 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ManifestError, "changed"):
                 load_experiment(self.root / "experiment.json")
 
+    def test_rejects_pinned_input_path_replaced_after_open(self):
+        model = self.root / "model.json"
+        replacement = self.root / "replacement.json"
+        replacement.write_text('{"schema_version": 1}\n', encoding="utf-8")
+        model_info = model.stat()
+        original_fstat = os.fstat
+
+        def replace_after_open(descriptor):
+            result = original_fstat(descriptor)
+            if os.path.samestat(result, model_info) and replacement.exists():
+                os.replace(replacement, model)
+            return result
+
+        with patch.object(os, "fstat", replace_after_open):
+            with self.assertRaisesRegex(ManifestError, "changed during read"):
+                load_experiment(self.root / "experiment.json")
+
+    def test_rejects_input_metadata_change_during_read(self):
+        model = self.root / "model.json"
+        model_info = model.stat()
+        original_fstat = os.fstat
+
+        # Simulate a write-sensitive ctime transition without depending on
+        # filesystem timestamp resolution, or changing fixture contents.
+        class ChangedSnapshot:
+            def __init__(self, result):
+                self.result = result
+                self.st_ctime_ns = result.st_ctime_ns + 1
+
+            def __getattr__(self, name):
+                return getattr(self.result, name)
+
+        calls = 0
+
+        def change_during_read(descriptor):
+            nonlocal calls
+            result = original_fstat(descriptor)
+            if os.path.samestat(result, model_info):
+                calls += 1
+                if calls == 2:
+                    return ChangedSnapshot(result)
+            return result
+
+        with patch.object(os, "fstat", change_during_read):
+            with self.assertRaisesRegex(ManifestError, "changed during read"):
+                load_experiment(self.root / "experiment.json")
+
     def test_json_size_bound_cannot_be_bypassed_by_growth_after_lstat(self):
         model = self.root / "model.json"
         original = model.read_bytes()

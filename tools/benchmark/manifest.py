@@ -78,6 +78,16 @@ def _require_schema(document: dict[str, Any], label: str) -> None:
         raise ManifestError(f"{label}.schema_version must be {SCHEMA_VERSION}")
 
 
+def _same_input_snapshot(before: os.stat_result, after: os.stat_result) -> bool:
+    """Compare identity and write-sensitive metadata (not access time)."""
+    return (
+        stat.S_ISREG(after.st_mode)
+        and os.path.samestat(before, after)
+        and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    )
+
+
 def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
     try:
         info = path.lstat()
@@ -104,7 +114,7 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
                 raise ManifestError(f"{label} changed or is not a regular file: {path}")
             if opened.st_size > MAX_JSON_BYTES:
                 raise ManifestError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
-            if (opened.st_size, opened.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            if not _same_input_snapshot(info, opened):
                 raise ManifestError(f"{label} changed during inspection: {path}")
             # The descriptor may grow again after fstat. Bound the actual
             # read independently of any metadata checks.
@@ -112,10 +122,14 @@ def _read_json(path: Path, label: str) -> tuple[dict[str, Any], str]:
             if len(raw) > MAX_JSON_BYTES:
                 raise ManifestError(f"{label} exceeds {MAX_JSON_BYTES} bytes")
             finished = os.fstat(handle.fileno())
+            try:
+                current = path.lstat()
+            except FileNotFoundError as exc:
+                raise ManifestError(f"{label} changed during read: {path}") from exc
             if (
                 len(raw) != opened.st_size
-                or (finished.st_size, finished.st_mtime_ns)
-                != (opened.st_size, opened.st_mtime_ns)
+                or not _same_input_snapshot(opened, finished)
+                or not _same_input_snapshot(finished, current)
             ):
                 raise ManifestError(f"{label} changed during read: {path}")
     except ManifestError:
