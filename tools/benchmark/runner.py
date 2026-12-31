@@ -512,6 +512,14 @@ def _paired_comparison(
     start_coverage = {"matching": 0, "different": 0, "unavailable": 0}
     deltas, scored_deltas, matching_start_scored_deltas = [], [], []
     matching_scored_pairs, matching_completed_pairs = [], []
+    outcome_keys = {
+        (True, True): "both_completed",
+        (False, True): "candidate_only_completed",
+        (True, False): "baseline_only_completed",
+        (False, False): "neither_completed",
+    }
+    scored_outcomes = dict.fromkeys(outcome_keys.values(), 0)
+    matching_scored_outcomes = dict(scored_outcomes)
     unknown_baseline = unknown_candidate = 0
     seed_deltas: dict[int, list[int]] = {}
     for scenario_id, seed in units:
@@ -534,7 +542,10 @@ def _paired_comparison(
         if before_scored and after_scored:
             coverage["both_scored"] += 1
             scored_deltas.append(delta)
+            outcome = outcome_keys[before == "completed", after == "completed"]
+            scored_outcomes[outcome] += 1
             if start_status == "matching":
+                matching_scored_outcomes[outcome] += 1
                 matching_start_scored_deltas.append(delta)
                 pair = (indexed_rows[scenario_id, seed, baseline],
                         indexed_rows[scenario_id, seed, candidate])
@@ -571,6 +582,8 @@ def _paired_comparison(
         "pair_unit": "scenario_id+seed",
         "pair_count": len(deltas),
         "pair_coverage": coverage,
+        "scored_pair_outcomes": scored_outcomes,
+        "matching_start_scored_pair_outcomes": matching_scored_outcomes,
         "recorded_actor_start_coverage": start_coverage,
         "matching_start_scored_pairs": len(matching_start_scored_deltas),
         "matching_start_scored_pair_completion_delta": (

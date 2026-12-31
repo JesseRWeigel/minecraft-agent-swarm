@@ -75,6 +75,14 @@ class VerifyReportCliTests(unittest.TestCase):
             self.assertIn(f"| {pair['candidate_condition']} | {pair['pair_count']} |", result.stdout)
             cluster = pair["seed_cluster_uncertainty"]
             self.assertIn(f"{cluster['lower']:+.2%} to {cluster['upper']:+.2%}", result.stdout)
+        self.assertIn("Joint outcomes (matching recorded start + both scored)", result.stdout)
+        for pair in report["summary"]["paired_comparisons"]:
+            counts = pair["matching_start_scored_pair_outcomes"]
+            self.assertIn(
+                f"| {pair['candidate_condition']} | {counts['both_completed']} | "
+                f"{counts['candidate_only_completed']} | {counts['baseline_only_completed']} | "
+                f"{counts['neither_completed']} |", result.stdout,
+            )
         self.assertEqual(self.run_module("verify_report", *args).stdout, result.stdout)
         self.assertEqual(self.report.read_bytes(), self.original)
         self.report.write_bytes(self.original.replace(b'"trial_count": 60', b'"trial_count": 61'))
