@@ -225,6 +225,27 @@ esac
         self.assertIn('BOTS_CONNECTED=unavailable', result.stdout)
         self.assertNotIn('ALERTS=none', result.stdout)
 
+    def test_health_never_uses_startup_grace_when_worker_uptime_is_unknown(self):
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'echo "State Recv-Q Send-Q Local Peer Process"')
+        for probe in ['exit 1', 'exit 0', 'echo unknown', 'echo 08',
+                      'echo 999999999999999999999999999999']:
+            with self.subTest(probe=probe):
+                self.fake('ps', f'''
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) {probe};;
+  *etime*) echo 00:13:20;;
+  *pcpu*) echo 1;;
+esac
+''')
+                result = self.run_script('swarm-health.sh')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('ALERTS=worker_uptime_unavailable', result.stdout)
+                self.assertNotIn('BOTS_STILL_CONNECTING=', result.stdout)
+                self.assertNotIn('ALERTS=none', result.stdout)
+
     def test_health_counts_only_exact_worker_pid_and_minecraft_port(self):
         self.fake('ps', """
 case "$*" in
