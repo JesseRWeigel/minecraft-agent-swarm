@@ -59,7 +59,8 @@ These fields have deliberately separate meanings:
   `episode_completion_basis: not_independently_verified` remain fixed in this
   version. Balanced action or model-request pairs are not an episode-end signal.
 
-The audit reports duplicate event IDs, duplicate or unmatched action starts and
+The audit reports duplicate event IDs, event sequence numbers that repeat or
+fall below the prior highest accepted sequence, duplicate or unmatched action starts and
 terminals, duplicate or unmatched model requests and responses, balanced pairs
 that cross bot episodes or whose finish appears before their start in the
 append-only stream, incomplete or
@@ -69,6 +70,9 @@ missing or corrupt payloads, unavailable or invalid references, malformed
 and unused payload blobs. Referenced corrupt blobs are retained with their
 actual hash and the expected content-addressed hash so corruption is visible
 rather than silently repaired. Unused blobs are reported but not copied.
+Sequence findings identify the event ID, recorded sequence, previous highest
+sequence and byte offset. They are review cues, not proof of tampering: gaps
+alone are not flagged, and no accepted event is discarded or reordered.
 
 The exporter copies the event stream, each referenced payload it found, and the
 generated audit. It does not transform repeated prompt fields or compress
