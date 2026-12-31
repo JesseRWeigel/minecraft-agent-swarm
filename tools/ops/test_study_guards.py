@@ -371,6 +371,45 @@ esac
         self.assertTrue(state.is_file())
         self.assertEqual(self.run_script('swarm-health.sh').returncode, 0)
 
+    def test_health_reports_failed_per_bot_probe_and_retries_window(self):
+        self.fake('ps', """
+case "$*" in
+  '-eo pid,args') echo '1 node tsx/dist/loader.mjs src/index.ts';;
+  *etimes*) echo 800;;
+  *etime*) echo 00:13:20;;
+  *pcpu*) echo 1;;
+esac
+""")
+        self.fake('pgrep', 'exit 0')
+        self.fake('readlink', 'exit 1')
+        self.fake('ss', 'for i in 1 2 3 4 5; do echo "ESTAB 0 0 localhost:40000 localhost:25565 users:(node,pid=1)"; done')
+        self.env['TMPDIR'] = str(self.root)
+        sessions = self.root / 'logs/sessions'
+        sessions.mkdir(parents=True)
+        session = sessions / 'test.json'
+        session.write_text('{"perBot":{"Atlas":{"actions":10,"deaths":1}}}')
+        self.fake('date', 'echo 10000')
+        self.assertEqual(self.run_script('swarm-health.sh').returncode, 0)
+        state = self.root / 'swarm-health-prev.txt'
+        before = state.read_bytes()
+        session.write_text('{"perBot":{"Atlas":{"actions":20,"deaths":6,"itemsDeposited":60}}}')
+        self.fake('date', 'echo 13600')
+        self.fake('node', 'echo "missing tsx" >&2; exit 1')
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('bot_death_rate_probe_unavailable', result.stdout)
+        self.assertIn('WORST_BOT_DEATHS_PER_HR=unavailable', result.stdout)
+        self.assertEqual(state.read_bytes(), before)
+        self.fake('node', """
+[[ "$4" == 'Atlas:1' && "$5" == 'Atlas:6' && "$6" == 3600 ]] || exit 2
+echo 'WORST_BOT_DEATHS_PER_HR=Atlas:5'
+echo 'ALERT=one_bot_dying_Atlas_5_per_hr_over_4'
+""")
+        result = self.run_script('swarm-health.sh')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('one_bot_dying_Atlas_5_per_hr_over_4', result.stdout)
+        self.assertIn('PREV_DEATHS="6"', state.read_text())
+
     def test_health_reports_failed_previous_sample_replacement(self):
         self.fake('ps', """
 case "$*" in
