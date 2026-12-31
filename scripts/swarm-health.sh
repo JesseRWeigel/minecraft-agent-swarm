@@ -420,8 +420,15 @@ PY_SAMPLE
       # hour reads as 8/hr against a 10/hr bar whether that is every bot once or
       # one bot eight times. Rate each bot over this same window.
       if [[ -n "${DEATHS_BY_BOT:-}" && -n "${PREV_DEATHS_BY_BOT:-}" ]]; then
-        PER_BOT=$(node --import tsx src/monitor/death-rate-cli.ts \
-          "$PREV_DEATHS_BY_BOT" "$DEATHS_BY_BOT" "$ELAPSED_S" 2>/dev/null || true)
+        if ! PER_BOT=$(node --import tsx src/monitor/death-rate-cli.ts \
+          "$PREV_DEATHS_BY_BOT" "$DEATHS_BY_BOT" "$ELAPSED_S" 2>/dev/null); then
+          # Missing dependencies or a failed probe are not a healthy window.
+          # Keep the previous sample so the next successful run can assess it.
+          echo "WORST_BOT_DEATHS_PER_HR=unavailable"
+          ALERTS+=("bot_death_rate_probe_unavailable")
+          echo "ALERTS=$(IFS=,; echo "${ALERTS[*]}")"
+          exit 1
+        fi
         sed -n 's/^WORST_BOT_DEATHS_PER_HR=/WORST_BOT_DEATHS_PER_HR=/p' <<<"$PER_BOT"
         BOT_ALERT=$(sed -n 's/^ALERT=//p' <<<"$PER_BOT")
         [[ -n "$BOT_ALERT" ]] && ALERTS+=("$BOT_ALERT")
