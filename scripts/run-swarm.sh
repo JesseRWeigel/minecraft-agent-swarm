@@ -56,6 +56,12 @@ while (( restarts < RESTART_CAP )); do
     echo "[Supervisor] ops mode is MAINTENANCE — refusing automatic launch (FORCE_START=1 permits a deliberate initial launch)."
     exit 0
   fi
+  # A live process may crash just as an operator enters evaluation. A retry
+  # must never become the first process of a controlled trial implicitly.
+  if [[ "$current_mode" == "evaluation" ]] && (( restarts > 0 )); then
+    echo "[Supervisor] ops mode is EVALUATION — refusing automatic launch; start the trial deliberately."
+    exit 0
+  fi
   started=$(date +%s)
   echo "[Supervisor] Starting swarm (restart #$restarts) at $(date -u +%H:%M:%SZ)"
 

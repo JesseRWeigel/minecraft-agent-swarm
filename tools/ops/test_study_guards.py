@@ -72,6 +72,15 @@ class StudyGuards(unittest.TestCase):
         self.assertEqual(self.run_script('run-swarm.sh').returncode, 0)
         self.assertEqual((self.root / 'launches').read_text(), 'launch\n')
 
+    def test_evaluation_entered_during_cooldown_requires_deliberate_launch(self):
+        self.env['WORLD_SNAPSHOT_ID'] = 'a' * 64
+        self.fake('npm', 'echo launch >> launches; exit 1')
+        self.fake('sleep', """printf '%s' '{"mode":"evaluation","trial":"trial-a"}' > ops/state.json""")
+        result = self.run_script('run-swarm.sh')
+        self.assertEqual((self.root / 'launches').read_text(), 'launch\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('refusing automatic', result.stdout)
+
     def test_launch_exports_commit_clean_diff_and_leaves_unknown_fields_empty(self):
         self.env['DATASET_TRIAL_ID'] = 'stale-trial'
         self.env['DATASET_WORLD_SNAPSHOT_ID'] = 'b' * 64
