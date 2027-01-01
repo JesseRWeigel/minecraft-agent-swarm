@@ -186,10 +186,17 @@ def _safe_input(path, max_bytes=MAX_JSON_BYTES):
     before = path.stat()
     if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
         raise ValueError("invalid or oversized input")
-    data = path.read_bytes()
-    after = path.stat()
     identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
-    if identity(before) != identity(after):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or identity(before) != identity(opened):
+            raise ValueError("input changed before reading")
+        data = handle.read(max_bytes + 1)
+        after = os.fstat(handle.fileno())
+    if len(data) > max_bytes:
+        raise ValueError("oversized input")
+    if identity(opened) != identity(after) or identity(after) != identity(path.stat()) or len(data) != after.st_size:
         raise ValueError("input changed while reading")
     return data
 
