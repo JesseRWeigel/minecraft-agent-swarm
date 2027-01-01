@@ -361,9 +361,12 @@ def _audit_relationships(db: sqlite3.Connection) -> None:
     _audit_pair_linkage(db, "requests", "request_id", "model_request_episode_mismatch", "model_response_precedes_request")
 
 
-def _read_payload_evidence(db: sqlite3.Connection, path: Path, expected_hash: str) -> None:
-    info = path.stat()
-    if info.st_size > MAX_EVENT_LINE_BYTES:
+def _read_payload_evidence(
+    db: sqlite3.Connection, path: Path, expected_hash: str, actual_hash: str, size: int
+) -> None:
+    # Oversized classification belongs to the inventoried bytes, not a
+    # second path lookup that may observe a transient replacement.
+    if size > MAX_EVENT_LINE_BYTES:
         _finding(db, "payload_json_unreadable", reference=f"sha256:{expected_hash}", reason="oversized")
         return
     try:
@@ -371,7 +374,7 @@ def _read_payload_evidence(db: sqlite3.Connection, path: Path, expected_hash: st
         with os.fdopen(os.open(path, flags), "rb") as handle:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
-                raise ValueError("payload is not a regular file")
+                raise ExportError(f"payload changed to a non-regular file: {path}")
             data = handle.read(MAX_EVENT_LINE_BYTES + 1)
             after = os.fstat(handle.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ino) != (
@@ -379,9 +382,11 @@ def _read_payload_evidence(db: sqlite3.Connection, path: Path, expected_hash: st
             after.st_mtime_ns,
             after.st_ino,
         ):
-            raise ValueError("payload changed while reading")
-        if len(data) > MAX_EVENT_LINE_BYTES:
-            raise ValueError("payload grew beyond the read bound")
+            raise ExportError(f"payload changed while reading: {path}")
+        # A stable descriptor alone cannot prove this was the same content
+        # inventoried earlier. Audit only the bytes that will be copied.
+        if len(data) != size or hashlib.sha256(data).hexdigest() != actual_hash:
+            raise ExportError(f"payload changed between inventory and evidence read: {path}")
         value = strict_decode(data)
     except ValueError as error:
         _finding(db, "payload_json_unreadable", reference=f"sha256:{expected_hash}", reason=str(error))
@@ -424,7 +429,7 @@ def _resolve_payloads(db: sqlite3.Connection) -> tuple[int, int]:
                 actual_sha256=actual_hash,
                 source_relpath=source_relpath,
             )
-        _read_payload_evidence(db, Path(source_path), expected_hash)
+        _read_payload_evidence(db, Path(source_path), expected_hash, actual_hash, size)
         entry = {
             "source_relpath": source_relpath,
             "archive_relpath": f"files/{source_relpath}",
