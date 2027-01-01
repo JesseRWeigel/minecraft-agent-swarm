@@ -226,6 +226,48 @@ class ReviewToolTests(unittest.TestCase):
         # Unmodified extracted packet remains acceptable.
         create_scaffold(self.root / "packet.json", "a", "m", self.root / "valid-scaffold.json")
 
+    def test_scaffold_cli_rejects_impossible_archive_tail_evidence(self):
+        self.build_fixture()
+        original = self.extract()
+        observed = sorted({
+            line["line_no"]
+            for candidate in original["candidates"]
+            for lines in [candidate["evidence_lines"]] + [
+                segment["evidence_lines"] for segment in candidate["extension_segments"]
+            ]
+            for line in lines
+            if line["availability"] == "available"
+            and line["line_no"] not in {c["line_no"] for c in original["candidates"]}
+            and line["line_no"] < max(c["line_no"] for c in original["candidates"])
+        })
+        self.assertTrue(observed)
+        for availability in ("beyond_captured_end", "incomplete_tail"):
+            with self.subTest(availability=availability):
+                packet = copy.deepcopy(original)
+                for candidate in packet["candidates"]:
+                    for window, lines, flag in [
+                        (candidate, candidate["evidence_lines"], "initial_window_censored"),
+                        *((segment, segment["evidence_lines"], "censored")
+                          for segment in candidate["extension_segments"]),
+                    ]:
+                        for line in lines:
+                            if line["line_no"] == observed[0]:
+                                line.update(availability=availability, record=None)
+                        window[flag] = any(line["availability"] != "available" for line in lines)
+                packet["packet_sha256"] = review._hash_value({**packet, "packet_sha256": ""})
+                path = self.root / f"{availability}.json"
+                path.write_text(json.dumps(packet))
+                output = self.root / f"{availability}-scaffold.json"
+                result = subprocess.run([
+                    sys.executable, str(Path(review.__file__)), "scaffold",
+                    "--packet", str(path), "--reviewer", "a", "--model", "m",
+                    "--output", str(output),
+                ], capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("packet archive tail evidence is inconsistent", result.stderr)
+                self.assertFalse(output.exists())
+        create_scaffold(self.root / "packet.json", "a", "m", self.root / "valid-scaffold.json")
+
     def test_schema_identity_covers_required_fields_and_tool_source(self):
         self.build_fixture()
         packet = self.extract(limit=1)
