@@ -524,6 +524,11 @@ def _event_counts(path: Path, entry: dict, run_id: str, db: sqlite3.Connection) 
     # rows (including duplicate event IDs) exactly as the exporter does.
     def accepted(event, _offset):
         db.execute("INSERT OR IGNORE INTO episodes VALUES (?)", (event["episodeId"],))
+        db.execute(
+            "INSERT INTO accepted_event_ids VALUES (?,1) "
+            "ON CONFLICT(id) DO UPDATE SET occurrences=occurrences+1",
+            (event["eventId"],),
+        )
         ref = event.get("payloadRef")
         if isinstance(ref, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", ref):
             db.execute("INSERT OR IGNORE INTO referenced_payloads VALUES (?)", (ref[7:],))
@@ -604,6 +609,29 @@ def _verify_payload_references(db: sqlite3.Connection) -> None:
             raise ManifestError(message)
 
 
+def _track_duplicate_event_finding(db: sqlite3.Connection, detail: dict) -> None:
+    event_id = detail.get("event_id")
+    if set(detail) != {"event_id"} or not is_unicode_text(event_id) or not event_id:
+        raise ManifestError("invalid duplicate event audit identity")
+    db.execute(
+        "INSERT INTO duplicate_event_findings VALUES (?,1) "
+        "ON CONFLICT(id) DO UPDATE SET occurrences=occurrences+1",
+        (event_id,),
+    )
+
+
+def _verify_duplicate_events(db: sqlite3.Connection) -> None:
+    # Each accepted occurrence after the first creates exactly one finding.
+    # Recount the per-ID multiplicity, not just a global duplicate total,
+    # so withholding a finding or assigning it to another event fails even
+    # if all manifest, shard, and audit hashes have been recomputed.
+    expected = "SELECT id,occurrences-1 FROM accepted_event_ids WHERE occurrences>1"
+    reported = "SELECT id,occurrences FROM duplicate_event_findings"
+    for left, right in ((expected, reported), (reported, expected)):
+        if db.execute(f"{left} EXCEPT {right}").fetchone() is not None:
+            raise ManifestError("duplicate event audit findings do not match accepted event IDs")
+
+
 def _audit_counts(path: Path, entry: dict, db: sqlite3.Connection) -> dict[str, int]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     digest = hashlib.sha256()
@@ -634,6 +662,8 @@ def _audit_counts(path: Path, entry: dict, db: sqlite3.Connection) -> dict[str, 
             if not isinstance(kind, str) or not kind or not isinstance(record.get("detail"), dict):
                 raise ManifestError("invalid audit record schema")
             _track_payload_finding(db, kind, record["detail"])
+            if kind == "duplicate_event_id":
+                _track_duplicate_event_finding(db, record["detail"])
             previous_id = finding_id
             counts[kind] += 1
         after = os.fstat(handle.fileno())
@@ -660,6 +690,8 @@ def verify_manifest(manifest_path: Path | str) -> dict:
                 PRAGMA cache_size=-2048;
                 PRAGMA temp.cache_size=-2048;
                 CREATE TABLE episodes(id TEXT PRIMARY KEY);
+                CREATE TABLE accepted_event_ids(id TEXT PRIMARY KEY, occurrences INTEGER NOT NULL);
+                CREATE TABLE duplicate_event_findings(id TEXT PRIMARY KEY, occurrences INTEGER NOT NULL);
                 CREATE TABLE referenced_payloads(expected TEXT PRIMARY KEY);
                 CREATE TABLE copied_payloads(expected TEXT PRIMARY KEY, actual TEXT, source TEXT);
                 CREATE TABLE missing_payloads(expected TEXT PRIMARY KEY);
@@ -699,6 +731,7 @@ def verify_manifest(manifest_path: Path | str) -> dict:
             if observed_event_counts != {key: totals[key] for key in ("events", "episodes", "referenced_payloads")}:
                 raise ManifestError("event stream totals do not reconcile with the root summary")
             _verify_payload_references(db)
+            _verify_duplicate_events(db)
     _, final_manifest_hash = _read_document(reader.path)
     if final_manifest_hash != reader.manifest_sha256:
         raise ManifestError("manifest changed while verifying")
