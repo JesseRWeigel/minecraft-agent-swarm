@@ -87,7 +87,12 @@ def _hash_file(path: Path) -> tuple[str, int, os.stat_result]:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ExportError(f"source is not a regular file: {path}")
-        for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
+        # A producer can continue appending while an export hashes its file.
+        # Stop at the opened size rather than chasing an advancing EOF.
+        while size < before.st_size:
+            chunk = handle.read(min(CHUNK_SIZE, before.st_size - size))
+            if not chunk:
+                raise ExportError(f"source changed while hashing: {path}")
             digest.update(chunk)
             size += len(chunk)
         after = os.fstat(handle.fileno())
@@ -123,7 +128,12 @@ def copy_regular(source: Path, destination: Path, expected: tuple[int, int, int,
                 expected_inode,
             ):
                 raise ExportError(f"source changed before copy: {source}")
-            for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
+            # Never exceed the byte count used by storage preflight, even
+            # if the writer grows the file after the initial identity check.
+            while size < expected_size:
+                chunk = handle.read(min(CHUNK_SIZE, expected_size - size))
+                if not chunk:
+                    raise ExportError(f"source changed while copying: {source}")
                 output.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)

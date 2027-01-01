@@ -681,6 +681,56 @@ class RunExportTests(unittest.TestCase):
                 self.export(output=output)
         self.assertFalse(output.exists())
 
+    def test_growing_source_never_reads_or_copies_past_snapshot_size(self):
+        original_fdopen = os.fdopen
+        for operation in ("hash", "copy"):
+            with self.subTest(operation=operation):
+                self.event_file.write_bytes(b"abcdef")
+                info = self.event_file.stat()
+                destination = self.base / "growing-copy"
+                seen = []
+
+                class AppendingReader:
+                    def __init__(self, handle):
+                        self.handle = handle
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        self.handle.close()
+
+                    def fileno(self):
+                        return self.handle.fileno()
+
+                    def read(self, size):
+                        result = self.handle.read(size)
+                        seen.append(len(result))
+                        if len(seen) == 1:
+                            with self_outer.event_file.open("ab") as writer:
+                                writer.write(b"appended data")
+                        return result
+
+                self_outer = self
+                def wrap(fd, mode):
+                    return AppendingReader(original_fdopen(fd, mode))
+
+                with mock.patch.object(run_export, "CHUNK_SIZE", 4), mock.patch.object(
+                    run_export.os, "fdopen", side_effect=wrap
+                ):
+                    with self.assertRaisesRegex(run_export.ExportError, "changed"):
+                        if operation == "hash":
+                            run_export._hash_file(self.event_file)
+                        else:
+                            run_export.copy_regular(
+                                self.event_file, destination,
+                                (info.st_size, info.st_mtime_ns, info.st_ino,
+                                 hashlib.sha256(b"abcdef").hexdigest()),
+                            )
+                self.assertEqual(sum(seen), info.st_size)
+                self.assertFalse(destination.exists())
+                self.assertEqual(self.event_file.read_bytes(), b"abcdefappended data")
+
     def test_source_mutation_aborts_without_a_final_manifest(self):
         self.add_event("observation", event_id="event-one")
         self.write_events()
