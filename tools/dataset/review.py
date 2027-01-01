@@ -732,10 +732,26 @@ def _validate_packet(packet):
     if not isinstance(packet["candidates"], list) or not packet["candidates"]:
         raise ValueError("packet candidates must be nonempty")
     seen = set()
+    previous_rank = packet["provenance"]["start_rank"] - 1
+    source_hashes = {}
+    shared_lines = {}
+
+    def record_shared_lines(source, lines):
+        # Extracted packets may intentionally share continuation evidence.
+        # A single archived line cannot have two different projections.
+        for line in lines:
+            key = (source, line["line_no"])
+            if key in shared_lines and shared_lines[key] != line:
+                raise ValueError("packet conflicting shared evidence")
+            shared_lines[key] = line
+
     for number, candidate in enumerate(packet["candidates"], 1):
         _exact(candidate, PACKET_CANDIDATE_KEYS, f"packet candidate {number}")
         _integer(candidate["review_number"], "packet review_number")
-        _integer(candidate["candidate_rank"], "packet candidate_rank")
+        rank = _integer(candidate["candidate_rank"], "packet candidate_rank")
+        if rank <= previous_rank:
+            raise ValueError("packet candidate rank order is invalid")
+        previous_rank = rank
         if candidate["review_number"] != number:
             raise ValueError("packet review numbers are invalid")
         record_id = _string(candidate["record_id"], "packet record_id")
@@ -744,7 +760,10 @@ def _validate_packet(packet):
         seen.add(record_id)
         for key in ("source_relpath", "session_id", "bot", "timestamp", "action"):
             _string(candidate[key], f"packet candidate {key}", maximum=2000)
-        _hex_hash(candidate["source_sha256"], "packet source hash")
+        source = candidate["source_relpath"]
+        source_hash = _hex_hash(candidate["source_sha256"], "packet source hash")
+        if source_hashes.setdefault(source, source_hash) != source_hash:
+            raise ValueError("packet source hash is inconsistent")
         line_no = _integer(candidate["line_no"], "packet line_no")
         expected_start = max(1, line_no - CONTINUATION_PROTOCOL["initial_before_lines"])
         expected_end = line_no + CONTINUATION_PROTOCOL["initial_after_lines"]
@@ -757,6 +776,7 @@ def _validate_packet(packet):
             candidate["evidence_lines"], start_line, end_line,
             candidate["initial_window_censored"], "initial",
         )
+        record_shared_lines(source, candidate["evidence_lines"])
         _check_candidate_identity(
             candidate, candidate["evidence_lines"][line_no - start_line], candidate["source_sha256"]
         )
@@ -777,6 +797,7 @@ def _validate_packet(packet):
                 segment["evidence_lines"], segment_start, segment_end,
                 segment["censored"], "extension",
             )
+            record_shared_lines(source, segment["evidence_lines"])
     return packet
 
 
