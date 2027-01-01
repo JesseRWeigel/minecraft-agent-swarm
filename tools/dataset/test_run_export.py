@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -656,6 +657,29 @@ class RunExportTests(unittest.TestCase):
             self.export(output=self.source / "nested-output")
         self.assertEqual(self.event_file.read_bytes(), source_bytes)
         self.assertEqual((output / "keep").read_text(), "keep")
+
+    def test_transient_payload_change_during_evidence_read_aborts_export(self):
+        reference = self.add_event("observation", event_id="event-one")
+        digest = reference[7:]
+        payload = self.payload_root / digest[:2] / f"{digest}.json"
+        original_bytes = payload.read_bytes()
+        original_stat = payload.stat()
+        self.write_events()
+        original = run_export._read_payload_evidence
+
+        def transient(db, path, *hashes):
+            path.write_bytes(b'{"evidenceRefs":["unavailable:transient"]}\n')
+            try:
+                return original(db, path, *hashes)
+            finally:
+                path.write_bytes(original_bytes)
+                os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+
+        output = self.base / "transient"
+        with mock.patch.object(run_export, "_read_payload_evidence", side_effect=transient):
+            with self.assertRaisesRegex(run_export.ExportError, "payload changed"):
+                self.export(output=output)
+        self.assertFalse(output.exists())
 
     def test_source_mutation_aborts_without_a_final_manifest(self):
         self.add_event("observation", event_id="event-one")
