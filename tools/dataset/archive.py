@@ -140,19 +140,21 @@ def _assert_no_symlink_components(path: Path, stop: Path | None = None) -> None:
 
 
 def _open_source(path: Path) -> tuple[BinaryIO, os.stat_result]:
-    _lstat_regular(path)
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    before = _lstat_regular(path)
+    # A path can become a writerless FIFO between lstat and open. Never wait
+    # for a writer, and only accept the same regular inode we inspected.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
     try:
-        descriptor = os.open(path, flags)
-    except OSError:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ArchiveError(f"source is not a regular file: {path}")
+        if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            raise ArchiveError(f"source was replaced before opening: {path}")
+        handle = os.fdopen(descriptor, "rb", buffering=0)
+    except BaseException:
+        os.close(descriptor)
         raise
-    handle = os.fdopen(descriptor, "rb", buffering=0)
-    info = os.fstat(descriptor)
-    if not stat.S_ISREG(info.st_mode):
-        handle.close()
-        raise ArchiveError(f"source is not a regular file: {path}")
     return handle, info
 
 
@@ -191,10 +193,9 @@ def _hash_exact(source: BinaryIO, byte_count: int) -> str:
 
 def sha256_file(path: Path) -> str:
     path = Path(path)
-    _lstat_regular(path)
     digest = hashlib.sha256()
-    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(os.open(path, flags), "rb", buffering=0) as handle:
+    handle, _ = _open_source(path)
+    with handle:
         while True:
             chunk = handle.read(CHUNK_SIZE)
             if not chunk:
@@ -349,8 +350,8 @@ class _JsonStreamParser:
 
 def _validate_json_file(path: Path) -> None:
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags), "rb", buffering=0) as raw:
+        raw, _ = _open_source(path)
+        with raw:
             import io
 
             with io.TextIOWrapper(io.BufferedReader(raw, CHUNK_SIZE), encoding="utf-8", errors="strict") as text:
@@ -878,10 +879,6 @@ def archive_sources(source_root: Path, output_root: Path, extra_root: Path | Non
 def _read_manifest(path: Path) -> dict:
     if path.is_symlink():
         raise ArchiveError(f"manifest symlink rejected: {path}")
-    info = _lstat_regular(path)
-    if info.st_size > MAX_MANIFEST_BYTES:
-        raise ArchiveError(f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
-
     def reject_duplicates(pairs: list[tuple[str, object]]) -> dict:
         value: dict[str, object] = {}
         for key, item in pairs:
@@ -891,8 +888,17 @@ def _read_manifest(path: Path) -> dict:
         return value
 
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            value = json.load(handle, object_pairs_hook=reject_duplicates)
+        handle, info = _open_source(path)
+        with handle:
+            if info.st_size > MAX_MANIFEST_BYTES:
+                raise ArchiveError(f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
+            import io
+
+            with io.BufferedReader(handle) as buffered:
+                data = buffered.read(MAX_MANIFEST_BYTES + 1)
+        if len(data) > MAX_MANIFEST_BYTES:
+            raise ArchiveError(f"manifest exceeds {MAX_MANIFEST_BYTES} bytes")
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=reject_duplicates)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ArchiveError(f"invalid manifest JSON: {exc}") from exc
     if not isinstance(value, dict):
@@ -997,8 +1003,8 @@ def verify_manifest(manifest_path: Path) -> dict:
         if sha256_file(archived) != digest:
             raise ArchiveError(f"archived hash mismatch: {archive_key}")
         if line_kind and record["captured_bytes"] > 0:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(archived, flags), "rb", buffering=0) as handle:
+            handle, _ = _open_source(archived)
+            with handle:
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
                     raise ArchiveError(f"archived line cutoff does not end at a newline: {archive_key}")
