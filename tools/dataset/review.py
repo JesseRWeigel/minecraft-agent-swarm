@@ -800,6 +800,25 @@ def _validate_packet(packet):
                 segment["censored"], "extension",
             )
             record_shared_lines(source, segment["evidence_lines"])
+    # A captured source is a finite sequence of lines. Missing lines beyond
+    # its captured end and an unterminated final line cannot be followed by
+    # any other observed line, even across different review candidates.
+    last_observed = {}
+    first_beyond = {}
+    first_incomplete = {}
+    for (source, number), line in shared_lines.items():
+        availability = line["availability"]
+        if availability == "beyond_captured_end":
+            first_beyond[source] = min(first_beyond.get(source, number), number)
+        else:
+            last_observed[source] = max(last_observed.get(source, number), number)
+            if availability == "incomplete_tail":
+                first_incomplete[source] = min(first_incomplete.get(source, number), number)
+    if (any(last_observed.get(source, 0) >= number
+            for source, number in first_beyond.items())
+        or any(last_observed[source] > number
+               for source, number in first_incomplete.items())):
+        raise ValueError("packet archive tail evidence is inconsistent")
     # Continuation evidence may overlap, but candidate initial windows
     # must remain disjoint as required by the sampling protocol.
     for windows in initial_windows.values():
