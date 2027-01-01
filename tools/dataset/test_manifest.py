@@ -1,8 +1,10 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from manifest import ManifestError, ManifestReader, verify_manifest
 
@@ -85,6 +87,37 @@ class ManifestTests(unittest.TestCase):
         manifest_path = root / "manifest.json"
         manifest_path.write_text(json.dumps(doc), encoding="utf-8")
         return manifest_path
+
+    def test_verify_rejects_root_replaced_between_stat_and_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "manifest.json"
+            path.write_text(json.dumps({
+                "schema_version": 1,
+                "captured_at_utc": "2026-09-12T00:00:00Z",
+                "source_root": "/private/source",
+                "complete": True,
+                "files": [],
+            }), encoding="utf-8")
+            self.assertEqual(verify_manifest(path)["files"], 0)
+            replacement = root / "replacement.json"
+            replacement.write_bytes(path.read_bytes())
+            original = root / "original.json"
+            real_open = os.open
+
+            def raced_open(target, flags, *args, **kwargs):
+                if target == path:
+                    path.rename(original)
+                    replacement.rename(path)
+                    descriptor = real_open(target, flags, *args, **kwargs)
+                    path.rename(replacement)
+                    original.rename(path)
+                    return descriptor
+                return real_open(target, flags, *args, **kwargs)
+
+            with patch("manifest.os.open", side_effect=raced_open):
+                with self.assertRaisesRegex(ManifestError, "manifest changed"):
+                    verify_manifest(path)
 
     def test_version_one_manifest_remains_supported(self):
         with tempfile.TemporaryDirectory() as directory:

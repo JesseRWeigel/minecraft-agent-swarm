@@ -129,17 +129,25 @@ def _read_document(path: Path) -> tuple[dict, str]:
         raise ManifestError("manifest is not a regular file")
     limit = max(MAX_V1_MANIFEST_BYTES, MAX_V2_ROOT_BYTES)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    def identity(metadata):
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                metadata.st_mtime_ns, metadata.st_ctime_ns)
+
     with os.fdopen(os.open(path, flags), "rb") as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ManifestError("manifest is not a regular file")
+        if identity(info) != identity(before):
+            raise ManifestError("manifest changed before reading")
         data = handle.read(limit + 1)
         after = os.fstat(handle.fileno())
-    if (before.st_size, before.st_mtime_ns, before.st_ino) != (
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ino,
-    ):
+    try:
+        current = path.lstat()
+    except FileNotFoundError as error:
+        raise ManifestError("manifest changed while reading") from error
+    if (not stat.S_ISREG(current.st_mode)
+            or identity(before) != identity(after)
+            or identity(after) != identity(current)):
         raise ManifestError("manifest changed while reading")
     if len(data) > limit:
         raise ManifestError("oversized manifest")
