@@ -361,6 +361,58 @@ class RunExportTests(unittest.TestCase):
         self.assertEqual(self.event_file.read_bytes(), original)
         verify_manifest(output / "manifest.json")
 
+    def test_cli_rejects_missing_or_relabelled_duplicate_event_findings(self):
+        for event_id in ("duplicate-a", "duplicate-b", "duplicate-a",
+                         "single", "duplicate-a", "duplicate-b"):
+            self.add_event("observation", event_id=event_id)
+        original = self.write_events()
+
+        # The exact duplicate occurrences are A twice and B once. A consistent
+        # but edited audit can otherwise conceal them from a later reviewer.
+        for variant in ("omitted_all", "omitted", "wrong_id", "wrong_multiplicity", "invented"):
+            with self.subTest(variant=variant):
+                output = self.base / variant
+                exported = self.export(output)
+                self.assertEqual(exported["audit"]["by_kind"], {"duplicate_event_id": 3})
+                manifest = output / "manifest.json"
+                command = [sys.executable, str(Path(run_export.__file__).resolve()),
+                           "verify", "--manifest", str(manifest)]
+                self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+                def rewrite_audit(entry, root):
+                    if entry["source_kind"] != "export_audit":
+                        return
+                    records = [json.loads(line) for line in
+                               (root / entry["archive_relpath"]).read_text().splitlines()]
+                    if variant == "omitted_all":
+                        records.clear()
+                    elif variant == "omitted":
+                        records.pop()
+                    elif variant == "wrong_id":
+                        records[0]["detail"]["event_id"] = "single"
+                    elif variant == "wrong_multiplicity":
+                        records[0]["detail"]["event_id"] = "duplicate-b"
+                    else:
+                        records.append({"finding_id": 0, "kind": "duplicate_event_id",
+                                        "detail": {"event_id": "invented"}})
+                    for index, record in enumerate(records, 1):
+                        record["finding_id"] = index
+                    encoded = b"".join(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+                                       + b"\n" for record in records)
+                    self.replace_entry_bytes(entry, root, encoded)
+
+                self.rewrite_export(manifest, rewrite_audit)
+                doc = json.loads(manifest.read_text())
+                count = {"omitted_all": 0, "omitted": 2, "invented": 4}.get(variant, 3)
+                doc["totals"]["audit_findings"] = count
+                doc["audit"] = {"findings": count,
+                                "by_kind": {"duplicate_event_id": count} if count else {}}
+                manifest.write_text(json.dumps(doc))
+                failed = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                self.assertEqual(failed.returncode, 2, failed.stdout + failed.stderr)
+                self.assertIn("duplicate event audit", failed.stderr)
+        self.assertEqual(self.event_file.read_bytes(), original)
+
     def test_audits_incomplete_tail_duplicate_ids_and_unmatched_action_and_request(self):
         self.add_event("action_started", event_id="duplicate", action_id="action-a")
         self.add_event("action_started", event_id="duplicate", action_id="action-a")
