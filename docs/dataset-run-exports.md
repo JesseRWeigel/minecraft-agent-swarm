@@ -125,8 +125,10 @@ and filesystem capacity. Warning
 thresholds are explicit command inputs.
 
 The existing index accepts both version-1 archive manifests and version-2 run
-exports. For version 2 it verifies and catalogs the event and payload files but
-indexes zero prospective event rows. Its summary reports
+exports. For version 2 it requires the full archive verifier, including
+reconciliation of event, payload-reference and audit totals and identities,
+before cataloging the files. A hash-consistent but unreconciled export produces
+no index. It indexes zero prospective event rows. Its summary reports
 `index_scope: legacy_trajectory_rows_only` and
 `prospective_event_rows_indexed: 0`; future event indexing needs a separate,
 versioned interpretation pipeline.
