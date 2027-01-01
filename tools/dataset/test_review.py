@@ -99,6 +99,37 @@ class ReviewToolTests(unittest.TestCase):
             limit=limit,
         )
 
+    def test_scaffold_rejects_packet_replaced_between_stat_and_open(self):
+        self.build_fixture()
+        self.extract(limit=1)
+        path = self.root / "packet.json"
+        replacement = self.root / "replacement.json"
+        replacement.write_bytes(path.read_bytes())
+        original = self.root / "original.json"
+        output = self.root / "raced-scaffold.json"
+        stat = Path.stat
+        calls = 0
+
+        def raced_stat(target, *args, **kwargs):
+            nonlocal calls
+            if target != path or kwargs.get("follow_symlinks") is False:
+                return stat(target, *args, **kwargs)
+            calls += 1
+            if calls == 1:
+                observed = stat(target, *args, **kwargs)
+                path.rename(original)
+                replacement.rename(path)
+                return observed
+            if calls == 2:
+                path.rename(replacement)
+                original.rename(path)
+            return stat(target, *args, **kwargs)
+
+        with patch.object(Path, "stat", raced_stat):
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                create_scaffold(path, "reviewer", "model", output)
+        self.assertFalse(output.exists())
+
     def test_extract_failed_sync_does_not_publish_partial_packet(self):
         self.build_fixture()
         output = self.root / "failed.json"
