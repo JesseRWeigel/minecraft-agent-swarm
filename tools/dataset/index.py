@@ -13,7 +13,7 @@ import stat
 import tempfile
 
 from label_rules import LABEL_VERSION, classify_legacy
-from manifest import ManifestReader, safe_archive_file
+from manifest import ManifestReader, safe_archive_file, verify_manifest
 
 MAX_LINE_BYTES = 4 * 1024 * 1024
 
@@ -123,6 +123,13 @@ def build_index(manifest_path, output_path, max_line_bytes=MAX_LINE_BYTES):
         raise ValueError('Index must be outside the immutable archive')
     manifest = ManifestReader(manifest_path)
     manifest_hash = manifest.manifest_sha256
+    if manifest.schema_version == 2:
+        # File hashes alone cannot establish that the event and audit
+        # summaries describe those files. Use the full run-export verifier
+        # before accepting the catalog, and bind it to this manifest.
+        verified = verify_manifest(manifest_path)
+        if verified['manifest_sha256'] != manifest_hash:
+            raise ValueError('Manifest changed before indexing')
     fd, scratch = tempfile.mkstemp(prefix='.dataset-index-', dir=output_path.parent)
     os.close(fd)
     db = sqlite3.connect(scratch)
@@ -181,7 +188,7 @@ def build_index(manifest_path, output_path, max_line_bytes=MAX_LINE_BYTES):
             counts['files'] += 1
         if counts['source_lines'] != counts['records'] + counts['excluded']:
             raise ValueError('Unreconciled source lines')
-        if hashlib.sha256(manifest_path.read_bytes()).hexdigest() != manifest_hash:
+        if ManifestReader(manifest_path).manifest_sha256 != manifest_hash:
             raise ValueError('Manifest changed')
         summary = dict(counts)
         summary['label_version'] = LABEL_VERSION

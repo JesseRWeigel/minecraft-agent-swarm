@@ -222,7 +222,7 @@ class IndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_index(self.manifest, self.output)
 
-    def test_sharded_run_export_is_verified_and_catalogued_without_indexing_event_rows(self):
+    def sharded_run_export(self):
         event_root = self.root / 'prospective'
         payload_root = event_root / 'payloads'
         payload_root.mkdir(parents=True)
@@ -245,7 +245,16 @@ class IndexTests(unittest.TestCase):
                    run_id='run-a', scope='closed_run', closure_kind='operator_assertion',
                    closure_reference='test-ledger:1', asserted_by='test-operator', max_shard_bytes=1024)
 
-        summary = build_index(export_root / 'manifest.json', self.output)
+        return export_root / 'manifest.json'
+
+    def test_sharded_run_export_is_verified_and_catalogued_without_indexing_event_rows(self):
+        manifest = self.sharded_run_export()
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name('index.py')),
+             'build', '--manifest', str(manifest), '--output', str(self.output)],
+            capture_output=True, text=True, timeout=20, check=True,
+        )
+        summary = json.loads(result.stdout)
 
         self.assertEqual(summary['manifest_schema_version'], 2)
         self.assertEqual(summary['records'], 0)
@@ -254,6 +263,32 @@ class IndexTests(unittest.TestCase):
         with sqlite3.connect(self.output) as database:
             kinds = {row[0] for row in database.execute('select kind from sources')}
         self.assertEqual(kinds, {'event_jsonl', 'event_payload', 'export_audit'})
+
+    def test_build_cli_refuses_unreconciled_v2_event_and_audit_totals(self):
+        manifest = self.sharded_run_export()
+        original = json.loads(manifest.read_text())
+        for kind in ('event_count', 'audit_count'):
+            with self.subTest(kind=kind):
+                document = json.loads(json.dumps(original))
+                if kind == 'event_count':
+                    document['totals']['events'] += 1
+                else:
+                    document['totals']['audit_findings'] += 1
+                    document['audit']['findings'] += 1
+                    document['audit']['by_kind']['duplicate_event_id'] = 1
+                manifest.write_text(json.dumps(document))
+                output = self.root / f'{kind}.sqlite'
+                result = subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name('index.py')),
+                     'build', '--manifest', str(manifest), '--output', str(output)],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('do not reconcile', result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse(list(self.root.glob('.dataset-index-*')))
+                self.assertEqual(json.loads(manifest.read_text()), document)
 
     def test_sampler_represents_all_families_before_repeating_one(self):
         families = ['navigation', 'food_resources', 'shared_resources',
