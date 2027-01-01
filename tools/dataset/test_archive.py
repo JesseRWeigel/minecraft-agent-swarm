@@ -152,6 +152,61 @@ class CaptureJsonlPrefixTests(unittest.TestCase):
 
             self.assertFalse(destination.exists())
 
+    def test_open_rejects_file_replaced_after_lstat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.jsonl"
+            replacement = root / "replacement.jsonl"
+            source.write_bytes(b'{"n":1}\n')
+            replacement.write_bytes(b'{"n":9}\n')
+            original_open = os.open
+
+            def swap(path, flags, *args):
+                if path == source:
+                    replacement.replace(source)
+                return original_open(path, flags, *args)
+
+            with mock.patch.object(archive.os, "open", side_effect=swap):
+                with self.assertRaisesRegex(archive.ArchiveError, "replaced"):
+                    archive.capture_jsonl_prefix(source, root / "copy.jsonl")
+            self.assertFalse((root / "copy.jsonl").exists())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK"), "requires POSIX FIFO")
+    def test_sha256_rejects_writerless_fifo_substitution_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "payload"
+            source.write_bytes(b"expected")
+            original_open = os.open
+
+            def swap(path, flags, *args):
+                if path == source:
+                    source.unlink()
+                    os.mkfifo(source)
+                    if not flags & os.O_NONBLOCK:
+                        self.fail("archive hash opens FIFO without O_NONBLOCK")
+                return original_open(path, flags, *args)
+
+            with mock.patch.object(archive.os, "open", side_effect=swap):
+                with self.assertRaisesRegex(archive.ArchiveError, "regular|replaced"):
+                    archive.sha256_file(source)
+
+    def test_manifest_growth_after_open_is_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "manifest.json"
+            source.write_bytes(b'{}')
+            original_open = archive._open_source
+
+            def grow(path):
+                handle, info = original_open(path)
+                with path.open("ab") as writer:
+                    writer.write(b" " * 100)
+                return handle, info
+
+            with mock.patch.object(archive, "MAX_MANIFEST_BYTES", 8):
+                with mock.patch.object(archive, "_open_source", side_effect=grow):
+                    with self.assertRaisesRegex(archive.ArchiveError, "manifest exceeds"):
+                        archive._read_manifest(source)
+
     def test_source_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
