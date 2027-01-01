@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from manifest import ManifestError, ManifestReader, verify_manifest
+from manifest import ManifestError, ManifestReader, scan_events, verify_manifest
 
 
 def digest(data: bytes) -> str:
@@ -118,6 +118,43 @@ class ManifestTests(unittest.TestCase):
             with patch("manifest.os.open", side_effect=raced_open):
                 with self.assertRaisesRegex(ManifestError, "manifest changed"):
                     verify_manifest(path)
+
+    def test_event_scan_never_chases_a_growing_stream(self):
+        original_fdopen = os.fdopen
+        for original in (b"{}\n", b"x" * 30):
+            with self.subTest(original=original), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "events.jsonl"
+                path.write_bytes(original)
+                seen = []
+
+                class AppendingReader:
+                    def __init__(self, handle):
+                        self.handle = handle
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        self.handle.close()
+
+                    def fileno(self):
+                        return self.handle.fileno()
+
+                    def readline(self, size):
+                        line = self.handle.readline(size)
+                        seen.append(len(line))
+                        if len(seen) == 1:
+                            with path.open("ab") as writer:
+                                writer.write(b"appended event\n")
+                        return line
+
+                with patch("manifest.MAX_EVENT_LINE_BYTES", 8), patch(
+                    "manifest.os.fdopen", side_effect=lambda fd, mode: AppendingReader(original_fdopen(fd, mode))
+                ):
+                    with self.assertRaisesRegex(ManifestError, "event source changed"):
+                        scan_events(path, "run-a", lambda *args, **kwargs: None, lambda *args: None)
+                self.assertEqual(sum(seen), len(original))
+                self.assertEqual(path.read_bytes(), original + b"appended event\n")
 
     def test_version_one_manifest_remains_supported(self):
         with tempfile.TemporaryDirectory() as directory:
