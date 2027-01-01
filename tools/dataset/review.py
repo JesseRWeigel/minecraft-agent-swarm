@@ -735,6 +735,7 @@ def _validate_packet(packet):
     previous_rank = packet["provenance"]["start_rank"] - 1
     source_hashes = {}
     shared_lines = {}
+    initial_windows = {}
 
     def record_shared_lines(source, lines):
         # Extracted packets may intentionally share continuation evidence.
@@ -776,6 +777,7 @@ def _validate_packet(packet):
             candidate["evidence_lines"], start_line, end_line,
             candidate["initial_window_censored"], "initial",
         )
+        initial_windows.setdefault(source, []).append((start_line, end_line))
         record_shared_lines(source, candidate["evidence_lines"])
         _check_candidate_identity(
             candidate, candidate["evidence_lines"][line_no - start_line], candidate["source_sha256"]
@@ -798,6 +800,12 @@ def _validate_packet(packet):
                 segment["censored"], "extension",
             )
             record_shared_lines(source, segment["evidence_lines"])
+    # Continuation evidence may overlap, but candidate initial windows
+    # must remain disjoint as required by the sampling protocol.
+    for windows in initial_windows.values():
+        ordered = sorted(windows)
+        if any(left[1] >= right[0] for left, right in zip(ordered, ordered[1:])):
+            raise ValueError("packet initial windows overlap")
     return packet
 
 

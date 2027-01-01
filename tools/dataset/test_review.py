@@ -332,6 +332,27 @@ class ReviewToolTests(unittest.TestCase):
                     self.root / f"bad-context-{number}.json",
                 )
 
+    def test_scaffold_cli_rejects_overlapping_candidate_initial_windows(self):
+        candidates = self.build_fixture()
+        by_line = {item["line_no"]: item for item in candidates}
+        queue = json.loads(self.queue.read_text())
+        queue["candidates"] = [by_line[8], by_line[9]]
+        self.queue.write_text(json.dumps(queue))
+        packet_path = self.root / "overlap.json"
+        # Emulate an incorrectly produced, internally hash-consistent packet.
+        with patch.object(review, "_overlaps", return_value=False):
+            self.extract(limit=2, output=packet_path)
+        output = self.root / "scaffold.json"
+        result = subprocess.run(
+            [sys.executable, str(Path(review.__file__)), "scaffold",
+             "--packet", str(packet_path), "--reviewer", "a",
+             "--model", "fixture", "--output", str(output)],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("packet initial windows overlap", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_extract_skips_windows_overlapping_earlier_candidates(self):
         candidates = self.build_fixture(18)
         by_line = {item["line_no"]: item for item in candidates}
