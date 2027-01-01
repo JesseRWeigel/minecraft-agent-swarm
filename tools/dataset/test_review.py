@@ -180,6 +180,52 @@ class ReviewToolTests(unittest.TestCase):
                     self.assertNotIn("✗", projection)
                     self.assertNotIn("success=true", projection)
 
+    def test_scaffold_rejects_conflicting_shared_evidence_and_rank(self):
+        self.build_fixture()
+        original = self.extract()
+        first, second = original["candidates"][:2]
+        def lines(candidate):
+            return candidate["evidence_lines"] + [
+                line for segment in candidate["extension_segments"]
+                for line in segment["evidence_lines"]
+            ]
+        left = {line["line_no"]: line for line in lines(first)}
+        shared = next(line["line_no"] for line in lines(second)
+                      if line["availability"] == "available"
+                      and line["line_no"] in left
+                      and line["line_no"] != second["line_no"])
+        for case, message in (("conflicting_evidence", "conflicting shared evidence"),
+                              ("duplicate_rank", "candidate rank order"),
+                              ("source_hash", "source hash is inconsistent")):
+            with self.subTest(case=case):
+                packet = json.loads(json.dumps(original))
+                candidate = packet["candidates"][1]
+                if case == "conflicting_evidence":
+                    record = next(line["record"] for line in lines(candidate)
+                                  if line["line_no"] == shared)
+                    record["result"] = "different executor report"
+                    record["result_sha256"] = hashlib.sha256(record["result"].encode()).hexdigest()
+                    record["result_truncated"] = False
+                elif case == "duplicate_rank":
+                    candidate["candidate_rank"] = first["candidate_rank"]
+                else:
+                    candidate["source_sha256"] = "0" * 64
+                    candidate["record_id"] = f'{"0" * 64}:{candidate["line_no"]}'
+                packet["packet_sha256"] = review._hash_value({**packet, "packet_sha256": ""})
+                path = self.root / f"{case}.json"
+                path.write_text(json.dumps(packet))
+                output = self.root / f"{case}-scaffold.json"
+                result = subprocess.run([
+                    sys.executable, str(Path(review.__file__)), "scaffold",
+                    "--packet", str(path), "--reviewer", "a", "--model", "m",
+                    "--output", str(output),
+                ], capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(output.exists())
+        # Unmodified extracted packet remains acceptable.
+        create_scaffold(self.root / "packet.json", "a", "m", self.root / "valid-scaffold.json")
+
     def test_schema_identity_covers_required_fields_and_tool_source(self):
         self.build_fixture()
         packet = self.extract(limit=1)
