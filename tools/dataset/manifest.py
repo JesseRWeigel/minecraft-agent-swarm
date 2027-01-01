@@ -467,18 +467,20 @@ def scan_events(event_file: Path, run_id: str, finding, accepted) -> tuple[int, 
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ManifestError("event source is not a regular file")
-        while True:
-            line = handle.readline(MAX_EVENT_LINE_BYTES + 1)
+        # A telemetry writer may append indefinitely. Read only the bytes
+        # present when the descriptor was opened, then reject any change.
+        while offset < before.st_size:
+            line = handle.readline(min(MAX_EVENT_LINE_BYTES + 1, before.st_size - offset))
             if not line:
-                break
+                raise ManifestError("event source changed while auditing")
             digest.update(line)
             offset += len(line)
             if len(line) > MAX_EVENT_LINE_BYTES:
                 finding("oversized_event_line", offset=offset)
-                while not line.endswith(b"\n"):
-                    line = handle.readline(1024 * 1024)
+                while not line.endswith(b"\n") and offset < before.st_size:
+                    line = handle.readline(min(1024 * 1024, before.st_size - offset))
                     if not line:
-                        break
+                        raise ManifestError("event source changed while auditing")
                     digest.update(line)
                     offset += len(line)
                 if line.endswith(b"\n"):
