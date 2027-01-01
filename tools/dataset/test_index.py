@@ -1,4 +1,6 @@
 import gc
+from unittest.mock import patch
+import index
 import hashlib
 import json
 from pathlib import Path
@@ -64,6 +66,33 @@ class IndexTests(unittest.TestCase):
         self.fixture(json.dumps(row()).encode() + b'\n')
         self.source.write_bytes(b'corrupt\n')
         with self.assertRaises(ValueError): build_index(self.manifest, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_index_never_consumes_growth_beyond_manifest_boundary(self):
+        for data, limit in [(b'{}\n', 400), (b'x' * 30, 10)]:
+            with self.subTest(data=data, limit=limit):
+                self.fixture(data)
+                original = index.bounded_lines
+                observed = []
+                def growing(handle, *args, **kwargs):
+                    with self.source.open('ab') as writer:
+                        writer.write(b'new bytes\n')
+                    yield from original(handle, *args, **kwargs)
+                    observed.append(handle.tell())
+                with patch.object(index, 'bounded_lines', growing):
+                    with self.assertRaises(ValueError):
+                        build_index(self.manifest, self.output, max_line_bytes=limit)
+                self.assertEqual(observed, [len(data)])
+                self.assertFalse(self.output.exists())
+
+    def test_larger_source_rejected_before_processing(self):
+        self.fixture(b'{}\n')
+        with self.source.open('ab') as writer:
+            writer.write(b'new bytes\n')
+        with patch.object(index, 'bounded_lines', wraps=index.bounded_lines) as read:
+            with self.assertRaises(ValueError):
+                build_index(self.manifest, self.output)
+        self.assertFalse(read.called)
         self.assertFalse(self.output.exists())
 
     def test_existing_output_not_replaced(self):

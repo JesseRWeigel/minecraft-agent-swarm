@@ -95,16 +95,18 @@ def family(action, reason):
     return 'other_recovery'
 
 
-def bounded_lines(handle, max_bytes, digest):
+def bounded_lines(handle, max_bytes, digest, remaining):
     line_no = 0
-    while True:
-        data = handle.readline(max_bytes + 1)
+    while remaining:
+        data = handle.readline(min(max_bytes + 1, remaining))
         if not data: break
+        remaining -= len(data)
         line_no += 1; digest.update(data)
         if len(data) > max_bytes:
-            while not data.endswith(b'\n'):
-                data = handle.readline(65536)
+            while remaining and not data.endswith(b'\n'):
+                data = handle.readline(min(65536, remaining))
                 if not data: break
+                remaining -= len(data)
                 digest.update(data)
             yield line_no, None, 'line_too_large'
         elif not data.endswith(b'\n'):
@@ -151,10 +153,17 @@ def build_index(manifest_path, output_path, max_line_bytes=MAX_LINE_BYTES):
             with os.fdopen(os.open(target, flags), 'rb') as handle:
                 before = os.fstat(handle.fileno())
                 if not stat.S_ISREG(before.st_mode): raise ValueError('Non-regular archive source')
+                remaining = entry['captured_bytes']
+                if before.st_size != remaining:
+                    raise ValueError('Archive hash/size mismatch')
                 if entry['source_kind'] != 'trajectory_jsonl':
-                    for chunk in iter(lambda: handle.read(1024*1024), b''): digest.update(chunk)
+                    while remaining:
+                        chunk = handle.read(min(1024*1024, remaining))
+                        if not chunk: break
+                        remaining -= len(chunk)
+                        digest.update(chunk)
                 else:
-                    for line_no, raw, error in bounded_lines(handle, max_line_bytes, digest):
+                    for line_no, raw, error in bounded_lines(handle, max_line_bytes, digest, remaining):
                         counts['source_lines'] += 1
                         row = None
                         if error is None:
