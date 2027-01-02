@@ -808,6 +808,56 @@ class RunExportTests(unittest.TestCase):
         for name in ("first", "second", "rewritten"):
             verify_manifest(self.base / name / "manifest.json")
 
+    def test_growth_comparison_never_reads_past_captured_event_size(self):
+        self.add_event("observation", event_id="event-one")
+        self.write_events()
+        self.export(output=self.base / "first")
+        self.add_event("observation", event_id="event-two")
+        self.write_events()
+        self.export(output=self.base / "second")
+        previous = ManifestReader(self.base / "first" / "manifest.json")
+        current = ManifestReader(self.base / "second" / "manifest.json")
+        entry = next(item for item in current.iter_files()
+                     if item["source_kind"] == "event_jsonl")
+        target = current.root / entry["archive_relpath"]
+        original_fdopen = os.fdopen
+        seen = []
+
+        class AppendingReader:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.handle.close()
+
+            def fileno(self):
+                return self.handle.fileno()
+
+            def read(self, size):
+                data = self.handle.read(size)
+                seen.append(len(data))
+                if len(seen) == 1:
+                    with target.open("ab") as writer:
+                        writer.write(b"appended outside snapshot")
+                return data
+
+        old_entries = list(previous.iter_files())
+        new_entries = list(current.iter_files())
+        with mock.patch.object(run_export, "CHUNK_SIZE", 128), mock.patch.object(
+            run_export.os, "fdopen", side_effect=lambda fd, mode: AppendingReader(original_fdopen(fd, mode))
+        ):
+            # The manifest readers also open shard files; wrap only the actual
+            # event-file comparison by supplying the already validated entries.
+            with mock.patch.object(previous, "iter_files", return_value=iter(old_entries)), mock.patch.object(
+                current, "iter_files", return_value=iter(new_entries)
+            ):
+                with self.assertRaisesRegex(run_export.ExportError, "changed"):
+                    run_export._require_event_prefix(previous, current)
+        self.assertEqual(sum(seen), entry["captured_bytes"])
+
     def test_growth_report_rejects_a_different_run(self):
         self.add_event("observation", event_id="event-one")
         self.write_events()

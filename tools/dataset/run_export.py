@@ -784,7 +784,13 @@ def _require_event_prefix(previous: ManifestReader, current: ManifestReader) -> 
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ExportError("growth event stream is not a regular file")
-        for chunk in iter(lambda: handle.read(CHUNK_SIZE), b""):
+        if before.st_size != new["captured_bytes"]:
+            raise ExportError("growth event stream changed during comparison")
+        # Compare only the verified snapshot, not a potentially advancing EOF.
+        while size < new["captured_bytes"]:
+            chunk = handle.read(min(CHUNK_SIZE, new["captured_bytes"] - size))
+            if not chunk:
+                raise ExportError("growth event stream changed during comparison")
             size += len(chunk)
             full.update(chunk)
             if remaining:
