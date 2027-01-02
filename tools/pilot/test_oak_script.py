@@ -32,11 +32,27 @@ class ScriptedHostAcceptanceTests(unittest.TestCase):
   from tools.pilot.oak_qualification import validate_result
   row=json.loads((Path(__file__).parents[2]/'docs/research/oak-negative-results-2026-09-22.json').read_text())['attempts'][2]
   fixture={'schema_version':1,'phase':'fixture','baseline':row['before'],'baselineVerification':{'status':'verified'},'setup':{'status':'configured','fixture':{'sha256':'b8d4a036e735f449674c207c94af99be2dc40680245ceb56c4f7c2a76e91a942'},'parentSetup':{'status':'configured'},'commandReceipts':[{'outcome':'issued'}]*7,'blockChecks':[{'status':'verified'}]*7}}
-  value={**row['lifecycle'],'schema_version':1,'status':'qualified','failure_case':'none','control_mode':'forward','trial_id':'collect-oak-log-v1','action_id':'collect-01','independent_observer_process':True,'error':None,'network_policy':'game_only_unix_v1','fixture':fixture,'before':row['before'],'terminal':row['terminal'],'action_started_monotonic':10,'action_finished_monotonic':14,'injection':None,'action_driver':'scripted','action_script':receipt('forward'),'action_output_eof':True}
+  value={**row['lifecycle'],'schema_version':1,'status':'qualified','failure_case':'none','control_mode':'forward','trial_id':'collect-oak-log-v1','action_id':'collect-01','independent_observer_process':True,'error':None,'network_policy':'game_only_unix_v1','fixture':fixture,'before':row['before'],'terminal':row['terminal'],'action_started_monotonic':0,'action_finished_monotonic':8,'injection':None,'action_driver':'scripted','action_script':receipt('forward'),'action_output_eof':True}
   self.assertTrue(validate_result(value,'forward',row['host_score'],action_driver='scripted'))
   for mutate in [lambda v:v.pop('action_script'),lambda v:v['action_script'].update(status='failed'),lambda v:v.update(action_output_eof=False),lambda v:v.pop('action_driver'),lambda v:v['action_script']['records'].pop(2)]:
    bad=copy.deepcopy(value);mutate(bad)
    self.assertFalse(validate_result(bad,'forward',row['host_score'],action_driver='scripted'))
+
+ def test_action_receipts_must_fit_worker_action_window(self):
+  import json
+  from pathlib import Path
+  from tools.pilot.oak_qualification import validate_result
+  from tools.pilot.test_fake_model_driver import receipt as fake_receipt
+  row=json.loads((Path(__file__).parents[2]/'docs/research/oak-negative-results-2026-09-22.json').read_text())['attempts'][2]
+  fixture={'schema_version':1,'phase':'fixture','baseline':row['before'],'baselineVerification':{'status':'verified'},'setup':{'status':'configured','fixture':{'sha256':'b8d4a036e735f449674c207c94af99be2dc40680245ceb56c4f7c2a76e91a942'},'parentSetup':{'status':'configured'},'commandReceipts':[{'outcome':'issued'}]*7,'blockChecks':[{'status':'verified'}]*7}}
+  for driver, script in (('scripted',receipt('forward')),('fake_model',fake_receipt('forward'))):
+   begin=script['records'][0]['started_monotonic']
+   finish=script['records'][-1]['finished_monotonic']
+   value={**row['lifecycle'],'schema_version':1,'status':'qualified','failure_case':'none','control_mode':'forward','trial_id':'collect-oak-log-v1','action_id':'collect-01','independent_observer_process':True,'error':None,'network_policy':'game_only_unix_v1','fixture':fixture,'before':row['before'],'terminal':row['terminal'],'action_started_monotonic':begin,'action_finished_monotonic':finish,'injection':None,'action_driver':driver,'action_script':script,'action_output_eof':True}
+   self.assertTrue(validate_result(value,'forward',row['host_score'],action_driver=driver))
+   for overrides in ({'action_started_monotonic':begin+.01},{'action_finished_monotonic':finish-.01},{'action_started_monotonic':10,'action_finished_monotonic':14}):
+    with self.subTest(driver=driver,overrides=overrides):
+     self.assertFalse(validate_result({**value,**overrides},'forward',row['host_score'],action_driver=driver))
 
  def test_action_receipt_file_must_match_worker_and_be_pinned(self):
   import tempfile,json
