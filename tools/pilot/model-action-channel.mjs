@@ -4,6 +4,7 @@ export function runModelActionChannel({ input, output, session, signal, timeoutM
     !input?.on ||
     !input?.off ||
     !output?.on ||
+    !output?.off ||
     !output?.write ||
     typeof session?.execute !== "function" ||
     typeof session?.close !== "function" ||
@@ -34,6 +35,8 @@ export function runModelActionChannel({ input, output, session, signal, timeoutM
     signal?.removeEventListener("abort", fail);
     input.off("data", onData);
     input.off("end", onEnd);
+    input.off("close", onInputClose);
+    output.off("close", fail);
     input.pause?.();
   };
   const fail = () => {
@@ -139,16 +142,25 @@ export function runModelActionChannel({ input, output, session, signal, timeoutM
     if (state === "awaiting_eof") succeed();
     else if (state === "reading") fail();
   }
+  function onInputClose() {
+    if (!ended) fail();
+  }
   // Keep bounded no-op-on-settlement error handlers on the dedicated streams;
   // a late error after cancellation must not become an unhandled stream error.
   timer = setTimeout(fail, timeoutMs);
+  input.on("error", fail);
+  output.on("error", fail);
+  input.on("close", onInputClose);
+  output.on("close", fail);
   signal?.addEventListener("abort", fail, { once: true });
   if (signal?.aborted) {
     fail();
     return done;
   }
-  input.on("error", fail);
-  output.on("error", fail);
+  if (input.destroyed || output.destroyed) {
+    fail();
+    return done;
+  }
   input.on("end", onEnd);
   input.on("data", onData);
   return done;

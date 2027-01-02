@@ -257,3 +257,60 @@ test("outer cancellation rejects idle channel and suppresses subsequent input", 
   await assert.rejects(runModelActionChannel({ ...g, signal: controller.signal }));
   assert.equal(g.closed, 1);
 });
+
+test("premature stream close aborts pending action before it can report completion", async () => {
+  for (const which of ["input", "output"]) {
+    let release;
+    const f = fixture(() => new Promise((r) => (release = r)));
+    let bytes = 0;
+    f.output.on("data", (b) => (bytes += b.length));
+    const rejected = assert.rejects(runModelActionChannel({ ...f, timeoutMs: 100 }));
+    f.input.write(line());
+    await Promise.resolve();
+    f[which].destroy();
+    await new Promise((r) => setImmediate(r));
+    try {
+      assert.equal(f.closed, 1);
+      release({ schema_version: 1, sequence: 1, status: "completed" });
+      await Promise.resolve();
+      assert.equal(bytes, 0);
+    } finally {
+      await rejected;
+    }
+  }
+});
+
+test("pre-aborted channel absorbs late dedicated stream errors", async () => {
+  const f = fixture(), controller = new AbortController();
+  controller.abort();
+  await assert.rejects(runModelActionChannel({ ...f, signal: controller.signal }));
+  assert.doesNotThrow(() => f.input.emit("error", new Error("late input error")));
+  assert.doesNotThrow(() => f.output.emit("error", new Error("late output error")));
+});
+
+test("already destroyed input or output stops without accepting work", async () => {
+  for (const which of ["input", "output"]) {
+    const f = fixture();
+    f[which].destroy();
+    await assert.rejects(runModelActionChannel({ ...f, timeoutMs: 100 }));
+    assert.equal(f.closed, 1);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test("normal input EOF and close can precede the finish reply callback", async () => {
+  const f = fixture();
+  let flush;
+  const output = new Writable({
+    write(chunk, encoding, callback) {
+      flush = callback;
+    },
+  });
+  const done = runModelActionChannel({ ...f, output, timeoutMs: 200 });
+  f.input.end(line("finish"));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(flush);
+  assert.equal(f.closed, 0);
+  flush();
+  assert.equal((await done).status, "finished");
+});
