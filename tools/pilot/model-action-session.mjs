@@ -86,7 +86,9 @@ export function createModelActionSession({
       try {
         await sleep(action.ticks * 50);
       } finally {
-        if (state === "active") safely(() => bot.clearControlStates());
+        // An active move is only bounded if its control cleanup succeeds.
+        // Failure teardown remains best-effort, but may not certify completion.
+        if (state === "active") await bot.clearControlStates();
       }
       return {};
     }
@@ -110,7 +112,7 @@ export function createModelActionSession({
       return {};
     }
     if (action.kind === "finish") {
-      bot.clearControlStates();
+      await bot.clearControlStates();
       return {};
     }
     throw failure();

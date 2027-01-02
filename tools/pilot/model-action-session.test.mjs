@@ -220,3 +220,37 @@ test("finished session may relinquish shutdown to the trusted lifecycle owner", 
   assert.throws(() => active.close({ disconnect: false }));
   active.close();
 });
+
+test("a failed movement cleanup cannot certify a bounded action or permit another", async () => {
+  for (const cleanup of [
+    () => { throw new Error("control cleanup failed"); },
+    async () => { throw new Error("control cleanup failed"); },
+  ]) {
+    const b = bot();
+    b.clearControlStates = cleanup;
+    const s = createModelActionSession({ bot: b, sleep: async () => {} });
+    try {
+      await assert.rejects(s.execute(req(1, { kind: "move", direction: "forward", ticks: 1 })));
+      assert.equal(s.status, "failed");
+      assert.equal(s.transcript[0].status, "failed");
+      assert.ok(b.calls.some((x) => x[0] === "end"));
+      await assert.rejects(s.execute(req(2, { kind: "observe" })));
+    } finally {
+      s.close();
+    }
+  }
+});
+
+test("finish waits for asynchronous control cleanup and fails on rejection", async () => {
+  const b = bot();
+  b.clearControlStates = async () => { throw new Error("control cleanup failed"); };
+  const s = createModelActionSession({ bot: b });
+  try {
+    await assert.rejects(s.execute(req(1, { kind: "finish" })));
+    assert.equal(s.status, "failed");
+    assert.equal(s.transcript[0].status, "failed");
+    assert.ok(b.calls.some((x) => x[0] === "end"));
+  } finally {
+    s.close();
+  }
+});
