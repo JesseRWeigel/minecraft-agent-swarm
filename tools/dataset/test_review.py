@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -87,6 +88,47 @@ class ReviewToolTests(unittest.TestCase):
             "candidates": candidates,
         }, sort_keys=True), encoding="utf-8")
         return candidates
+
+    def test_review_source_reader_never_chases_appended_bytes(self):
+        self.build_fixture(count=1)
+        real_fdopen = os.fdopen
+        source_relpath = "logs/trajectories/session.jsonl"
+        manifest = json.loads(self.manifest.read_text())
+        original = self.source.read_bytes()
+        source = self.source
+        for cap in (len(original), 8):
+            with self.subTest(max_line_bytes=cap):
+                self.source.write_bytes(original)
+                seen = []
+
+                class AppendingReader:
+                    def __init__(self, handle):
+                        self.handle = handle
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        self.handle.close()
+
+                    def fileno(self):
+                        return self.handle.fileno()
+
+                    def readline(self, size):
+                        line = self.handle.readline(size)
+                        seen.append(len(line))
+                        if len(seen) == 1:
+                            with source.open("ab") as writer:
+                                writer.write(b"appended trajectory\n")
+                        return line
+
+                with patch("review.MAX_LINE_BYTES", cap), patch(
+                    "review.os.fdopen", side_effect=lambda fd, mode: AppendingReader(real_fdopen(fd, mode))
+                ):
+                    with self.assertRaisesRegex(ValueError, "archive source changed"):
+                        review._read_sources(self.manifest, manifest, {source_relpath: {1}})
+                self.assertEqual(sum(seen), len(original))
+                self.assertEqual(self.source.read_bytes(), original + b"appended trajectory\n")
 
     def extract(self, start_rank=1, limit=3, output=None):
         return extract_packet(
