@@ -112,6 +112,13 @@ def validate_result(value, mode, recomputed, *, action_driver='fixed'):
     start,end=value.get('action_started_monotonic'),value.get('action_finished_monotonic')
     import math
     if any(type(x) not in (int,float) or not math.isfinite(x) for x in (start,end)) or not 0 <= end-start <= 20:return False
+    if action_driver in ('scripted','fake_model'):
+        # Both clocks are read inside the same worker. The validated serial
+        # receipt must belong to this action lifecycle, not just have its own
+        # internally consistent duration (e.g. a retained earlier receipt).
+        records = value['action_script']['records']
+        if not start <= records[0]['started_monotonic'] <= records[-1]['finished_monotonic'] <= end:
+            return False
     return endpoint_valid(recomputed,mode,value.get('before'),value.get('terminal'))
 
 
