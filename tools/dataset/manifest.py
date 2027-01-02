@@ -347,10 +347,12 @@ class ManifestReader:
                     raise ManifestError("manifest shard is not a regular file")
                 if before.st_size != shard["bytes"]:
                     raise ManifestError("manifest shard size mismatch")
-                while True:
-                    line = handle.readline(MAX_RECORD_LINE_BYTES + 1)
+                remaining = before.st_size
+                while remaining:
+                    line = handle.readline(min(MAX_RECORD_LINE_BYTES + 1, remaining))
                     if not line:
-                        break
+                        raise ManifestError("manifest shard changed while reading")
+                    remaining -= len(line)
                     digest.update(line)
                     if len(line) > MAX_RECORD_LINE_BYTES:
                         raise ManifestError("manifest shard record is oversized")
@@ -382,7 +384,13 @@ def _verify_file(path: Path, entry: dict) -> None:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ManifestError("archive path is not a regular file")
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        if before.st_size != entry["captured_bytes"]:
+            raise ManifestError(f"archive file hash or size mismatch: {entry['archive_relpath']}")
+        # Check only the declared snapshot, never chase a concurrent append.
+        while size < before.st_size:
+            chunk = handle.read(min(1024 * 1024, before.st_size - size))
+            if not chunk:
+                raise ManifestError("archive file changed while verifying")
             digest.update(chunk)
             size += len(chunk)
         cutoff = entry.get("complete_line_cutoff")
@@ -652,10 +660,12 @@ def _audit_counts(path: Path, entry: dict, db: sqlite3.Connection) -> dict[str, 
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ManifestError("audit path is not a regular file")
-        while True:
-            line = handle.readline(MAX_AUDIT_LINE_BYTES + 1)
+        if before.st_size != entry["captured_bytes"]:
+            raise ManifestError("audit file hash or size mismatch")
+        while size < before.st_size:
+            line = handle.readline(min(MAX_AUDIT_LINE_BYTES + 1, before.st_size - size))
             if not line:
-                break
+                raise ManifestError("audit file changed while verifying")
             digest.update(line)
             size += len(line)
             if len(line) > MAX_AUDIT_LINE_BYTES:
