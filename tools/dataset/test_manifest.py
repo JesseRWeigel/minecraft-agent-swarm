@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from manifest import ManifestError, ManifestReader, scan_events, verify_manifest
+from manifest import ManifestError, ManifestReader, scan_events, verify_manifest, _verify_file, _audit_counts
 
 
 def digest(data: bytes) -> str:
@@ -155,6 +155,59 @@ class ManifestTests(unittest.TestCase):
                         scan_events(path, "run-a", lambda *args, **kwargs: None, lambda *args: None)
                 self.assertEqual(sum(seen), len(original))
                 self.assertEqual(path.read_bytes(), original + b"appended event\n")
+
+    def test_manifest_shard_and_archive_verifier_do_not_chase_appends(self):
+        original_fdopen = os.fdopen
+        for kind in ("shard", "payload", "audit"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if kind == "shard":
+                    entry = self.file_entry("files/payload.json", b"{}")
+                    manifest_path = self.write_v2(root, [entry])
+                    reader = ManifestReader(manifest_path)
+                    path = root / "manifests" / "manifest-000001.jsonl"
+                    original = path.read_bytes()
+                    operation = lambda: list(reader.iter_files())
+                elif kind == "payload":
+                    path = root / "payload.json"
+                    original = b"payload"
+                    entry = self.file_entry("payload.json", original)
+                    path.write_bytes(original)
+                    operation = lambda: _verify_file(path, entry)
+                else:
+                    path = root / "audit.jsonl"
+                    original = b'{"finding_id":1,"kind":"malformed_event","detail":{}}\n'
+                    entry = self.file_entry("audit.jsonl", original, "export_audit")
+                    path.write_bytes(original)
+                    operation = lambda: _audit_counts(path, entry, None)
+                seen = []
+
+                class AppendingReader:
+                    def __init__(self, handle):
+                        self.handle = handle
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        self.handle.close()
+                    def fileno(self):
+                        return self.handle.fileno()
+                    def _read(self, method, *args):
+                        data = method(*args)
+                        seen.append(len(data))
+                        if len(seen) == 1:
+                            with path.open("ab") as writer:
+                                writer.write(original)
+                        return data
+                    def read(self, size):
+                        return self._read(self.handle.read, size)
+                    def readline(self, size):
+                        return self._read(self.handle.readline, size)
+
+                with patch("manifest.os.fdopen", side_effect=lambda fd, mode: AppendingReader(original_fdopen(fd, mode))):
+                    with self.assertRaises(ManifestError):
+                        operation()
+                self.assertEqual(sum(seen), len(original))
+                self.assertEqual(path.read_bytes(), original * 2)
 
     def test_version_one_manifest_remains_supported(self):
         with tempfile.TemporaryDirectory() as directory:
