@@ -285,8 +285,10 @@ export async function runParticipant({
         if (!cancelled) bot.setControlState("forward", false);
       }
     }
+    if (actionSession && actionSession.status !== "finished") throw new Error("model action session failed");
     await runPhase(() => sendMessage(outgoing("action_finished")), "send action finished");
     validateCommand(await runPhase(() => waitForCommand(), "wait finalize"), "finalize");
+    if (actionSession && actionSession.status !== "finished") throw new Error("model action session failed");
     protocolCompleted = true;
     result = {
       schema_version: 1,
@@ -301,7 +303,11 @@ export async function runParticipant({
   } finally {
     cancelled = true;
     actionAbort.abort();
-    actionSession?.close({ disconnect: !protocolCompleted });
+    try {
+      actionSession?.close({ disconnect: !protocolCompleted });
+    } catch {
+      result = { schema_version: 1, status: "failed" };
+    }
     let cleanupRemaining = 0;
     try {
       cleanupRemaining = Math.min(1000, remaining());

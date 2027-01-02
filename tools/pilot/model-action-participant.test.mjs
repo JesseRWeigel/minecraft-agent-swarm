@@ -133,3 +133,28 @@ test("action streams cannot be attached to a fixed-action mode", async () => {
   await assert.rejects(runParticipant({ ...f.args, movement: "forward" }));
   assert.deepEqual(f.events, []);
 });
+
+test("death after model finish cannot certify action or skip terminal cleanup", async () => {
+  for (const timing of ["before_eof", "before_finalize"]) {
+    const f = fixture();
+    // A bot end request does not necessarily emit its asynchronous end event
+    // before the trusted supervisor proceeds.
+    f.bot.end = () => f.events.push("end");
+    f.output.resume();
+    f.command(msg("begin"));
+    f.input.write(request(1, { kind: "finish" }));
+    const done = runParticipant(f.args);
+    await tick();
+    if (timing === "before_finalize") {
+      f.input.end();
+      await tick();
+      assert.deepEqual(f.sent, ["ready", "action_finished"]);
+    }
+    f.bot.emit("death");
+    if (timing === "before_eof") f.input.end();
+    f.command(msg("finalize"));
+    assert.equal((await done).status, "failed");
+    assert.ok(f.events.includes("destroy"));
+    if (timing === "before_eof") assert.deepEqual(f.sent, ["ready"]);
+  }
+});
