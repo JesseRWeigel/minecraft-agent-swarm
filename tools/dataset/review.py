@@ -485,19 +485,26 @@ def _read_sources(manifest_path, manifest, needed):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(target, flags), "rb") as handle:
             before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size != entry["captured_bytes"]:
+                raise ValueError("archive source hash/size mismatch")
             line_number = 0
-            while True:
-                data = handle.readline(MAX_LINE_BYTES + 1)
+            remaining = before.st_size
+            # Review extraction must never follow an advancing EOF, even
+            # when discarding an oversized row. Bind reads to the snapshot.
+            while remaining:
+                data = handle.readline(min(MAX_LINE_BYTES + 1, remaining))
                 if not data:
-                    break
+                    raise ValueError("archive source changed while extracting")
+                remaining -= len(data)
                 line_number += 1
                 digest.update(data)
                 oversized = len(data) > MAX_LINE_BYTES
                 if oversized:
-                    while not data.endswith(b"\n"):
-                        data = handle.readline(65536)
+                    while not data.endswith(b"\n") and remaining:
+                        data = handle.readline(min(65536, remaining))
                         if not data:
-                            break
+                            raise ValueError("archive source changed while extracting")
+                        remaining -= len(data)
                         digest.update(data)
                 if line_number not in wanted:
                     continue
