@@ -268,6 +268,11 @@ export class EpisodeEventRecorder {
   record(input: EpisodeEventInput, payload: unknown): EpisodeEvent {
     if (!this.health.complete) return this.unavailableEvent(input);
 
+    if (this.sequence >= Number.MAX_SAFE_INTEGER) {
+      this.fail(new Error("telemetry event sequence exhausted"));
+      return this.unavailableEvent(input);
+    }
+
     const prepared = preparePayload(payload);
     const bytes = prepared.bytes;
     const payloadRef = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
@@ -284,6 +289,13 @@ export class EpisodeEventRecorder {
     if (event.runId !== this.runId) {
       this.fail(new Error(`telemetry event run ID does not match ${this.runId}`));
       return { ...event, payloadRef: "unavailable:run_id_mismatch" };
+    }
+
+    try {
+      this.assertIncreasingSequence(event, this.sequence);
+    } catch (error) {
+      this.fail(error);
+      return { ...event, payloadRef: UNAVAILABLE_REF };
     }
 
     const prepared = preparePayload(payload);
@@ -306,8 +318,11 @@ export class EpisodeEventRecorder {
     if (!this.health.complete) return 0;
     const active = new Map<string, EpisodeEvent>();
     try {
+      let last = 0;
       forEachJsonLine(this.eventPath, (event) => {
         this.assertMatchingRun(event);
+        this.assertIncreasingSequence(event, last);
+        last = event.sequence;
         if (!event.actionId) return;
         if (event.kind === "action_started") active.set(event.actionId, event);
         if (event.kind === "action_finished") active.delete(event.actionId);
@@ -345,7 +360,8 @@ export class EpisodeEventRecorder {
       let last = 0;
       forEachJsonLine(this.eventPath, (event) => {
         this.assertMatchingRun(event);
-        if (typeof event.sequence === "number") last = Math.max(last, event.sequence);
+        this.assertIncreasingSequence(event, last);
+        last = event.sequence;
       });
       return last;
     } catch (error) {
@@ -372,12 +388,18 @@ export class EpisodeEventRecorder {
   }
 
   private unavailableEvent(input: EpisodeEventInput): EpisodeEvent {
-    return this.createEvent(input, UNAVAILABLE_REF, this.sequence + 1);
+    return this.createEvent(input, UNAVAILABLE_REF, Math.min(this.sequence + 1, Number.MAX_SAFE_INTEGER));
   }
 
   private assertMatchingRun(event: EpisodeEvent): void {
     if (!event || typeof event !== "object" || event.runId !== this.runId) {
       throw new Error(`telemetry event run ID does not match ${this.runId}`);
+    }
+  }
+
+  private assertIncreasingSequence(event: EpisodeEvent, previous: number): void {
+    if (!Number.isSafeInteger(event.sequence) || event.sequence <= previous) {
+      throw new Error("telemetry event sequence must be a strictly increasing safe integer");
     }
   }
 
