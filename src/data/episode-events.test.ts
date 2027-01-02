@@ -386,3 +386,89 @@ test("launch source evidence retains only validated fields and must match collec
   );
   assert.equal(launchSourceEvidence(" ".repeat(16385), context).status, "invalid");
 });
+
+test("recovery quarantines invalid or non-increasing event sequences without appending", () => {
+  for (const badSequence of [undefined, null, 0, -1, 1, 1.5, Number.MAX_SAFE_INTEGER + 1, "2"]) {
+    const root = mkdtempSync(path.join(tmpdir(), "episode-events-sequence-"));
+    const first = new EpisodeEventRecorder({ rootDir: root, runId: "sequence-run" });
+    const start = first.record(event(), { started: true });
+    const duplicate = { ...start, eventId: "invalid-sequence", sequence: badSequence };
+    appendFileSync(first.eventPath, JSON.stringify(duplicate) + "\n");
+    const original = readFileSync(first.eventPath);
+
+    const resumed = new EpisodeEventRecorder({ rootDir: root, runId: "sequence-run" });
+    assert.equal(resumed.health.complete, false, String(badSequence));
+    assert.match(resumed.health.lastError ?? "", /sequence/i);
+    assert.equal(resumed.recoverInterruptedActions(), 0);
+    assert.match(resumed.record(event(), { later: true }).payloadRef, /^unavailable:/);
+    assert.deepEqual(readFileSync(first.eventPath), original);
+  }
+});
+
+test("recordEpisodeEvent rejects duplicate or decreasing sequence before persisting", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "episode-events-replayed-sequence-"));
+  const recorder = new EpisodeEventRecorder({ rootDir: root, runId: "replayed-run" });
+  const first = recorder.record(event(), { first: true });
+  const original = readFileSync(recorder.eventPath);
+  const repeated = { ...first, eventId: "replayed-event", payloadRef: contentReference({ repeated: true }) };
+  const refused = recorder.recordEpisodeEvent(repeated, { repeated: true });
+  assert.equal(recorder.health.complete, false);
+  assert.match(recorder.health.lastError ?? "", /sequence/i);
+  assert.match(refused.payloadRef, /^unavailable:/);
+  assert.deepEqual(readFileSync(recorder.eventPath), original);
+});
+
+test("an exhausted sequence cannot emit an imprecise next record", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "episode-events-exhausted-sequence-"));
+  const recorder = new EpisodeEventRecorder({ rootDir: root, runId: "exhausted-run" });
+  const first = recorder.record(event(), { first: true });
+  const payload = { final: true };
+  recorder.recordEpisodeEvent(
+    { ...first, eventId: "last-event", sequence: Number.MAX_SAFE_INTEGER, payloadRef: contentReference(payload) },
+    payload,
+  );
+  assert.equal(recorder.health.complete, true);
+  const original = readFileSync(recorder.eventPath);
+  const refused = recorder.record(event(), { later: true });
+  assert.equal(recorder.health.complete, false);
+  assert.match(refused.payloadRef, /^unavailable:/);
+  assert.deepEqual(readFileSync(recorder.eventPath), original);
+});
+
+test("recovery revalidates sequence ordering if the file changes after opening", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "episode-events-recovery-sequence-"));
+  const recorder = new EpisodeEventRecorder({ rootDir: root, runId: "recovery-sequence-run" });
+  const first = recorder.record(event(), { first: true });
+  appendFileSync(recorder.eventPath, JSON.stringify({ ...first, eventId: "duplicate-sequence" }) + "\n");
+  const before = readFileSync(recorder.eventPath);
+
+  assert.equal(recorder.recoverInterruptedActions(), 0);
+  assert.equal(recorder.health.complete, false);
+  assert.match(recorder.health.lastError ?? "", /sequence/i);
+  assert.deepEqual(readFileSync(recorder.eventPath), before);
+});
+
+test("valid gaps in imported event sequences preserve the next sequence across recovery", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "episode-events-valid-sequence-gap-"));
+  const recorder = new EpisodeEventRecorder({ rootDir: root, runId: "sequence-gap-run" });
+  const start = recorder.record(event(), { first: true });
+  const payload = { second: true };
+  const imported = recorder.recordEpisodeEvent(
+    { ...start, eventId: "imported", kind: "observation", sequence: 5, payloadRef: contentReference(payload) },
+    payload,
+  );
+  assert.equal(imported.sequence, 5);
+  assert.equal(recorder.health.complete, true);
+
+  const resumed = new EpisodeEventRecorder({ rootDir: root, runId: "sequence-gap-run" });
+  assert.equal(resumed.recoverInterruptedActions(), 1);
+  assert.equal(resumed.health.complete, true);
+  const lines = readFileSync(resumed.eventPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    lines.map((line) => line.sequence),
+    [1, 5, 6],
+  );
+});
